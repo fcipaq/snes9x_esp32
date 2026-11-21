@@ -15,5 +15,7 @@ Features:
 
 Building:
 
+Tested on ESP-IDF v5.4
+
 - Pick your hardware platform (in components/engine/hwcfg.h)
 - Just build and flash with ESP-IDF (idf.py flash)
