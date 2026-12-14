@@ -81,7 +81,7 @@ enum
 
 enum
 {
-   MAX_ROM_SIZE = 0x500000 + 0x200,  // 5 MB cardridge + 512 bytes header
+   MAX_ROM_SIZE = 5 * 1024 * 1024 + 512,
    RAM_SIZE = 0x20000,
    SRAM_SIZE = 0x20000,
    VRAM_SIZE = 0x10000,
@@ -144,4 +144,14 @@ uint8_t* S9xGetMemPointer(uint32_t Address);
 uint8_t* GetBasePointer(uint32_t Address);
 
 extern uint8_t OpenBus;
+
+/* The first 8 kB of WRAM (direct page, stack and the $0000-$1FFF mirror in banks $00-$3F/$80-$BF)
+ * are by far the most accessed. They live in internal SRAM; the rest of WRAM stays in PSRAM.
+ * Memory.RAM [0 .. 0x1FFF] is unused while a game runs (only filled for save states). */
+#define LOWRAM_SIZE 0x2000
+extern uint8_t S9xLowRAM [LOWRAM_SIZE];
+#define WRAM_PTR(a) ((a) < LOWRAM_SIZE ? &S9xLowRAM [a] : &Memory.RAM [a])
+void S9xMapLowRAM(void);          /* redirect the low WRAM blocks of Memory.Map to S9xLowRAM */
+void S9xLowRAMSyncToRAM(void);    /* S9xLowRAM -> Memory.RAM (before saving a state) */
+void S9xLowRAMSyncFromRAM(void);  /* Memory.RAM -> S9xLowRAM (after loading a state) */
 #endif /* _memmap_h_ */

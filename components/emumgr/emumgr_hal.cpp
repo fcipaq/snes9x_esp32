@@ -42,6 +42,7 @@ extern "C" {
 #include "hwcfg.h"
 
 #include "usbhid.h"
+#include "uart_ctrl.h"
 
 #define ALPHABETIZE
 
@@ -67,7 +68,7 @@ bool em_ctrl_is_pressed(int btn) {
 #ifndef DEVBOARD  
   return ctrl_is_pressed(btn);
 #else
-  return usb_ctrl_is_pressed(btn);
+  return usb_ctrl_is_pressed(btn) || uart_ctrl_is_pressed(btn);
 #endif
 }
 
@@ -83,6 +84,7 @@ void em_ctrl_button_state_update() {
 #ifndef DEVBOARD
   ctrl_button_state_update();
 #endif
+  uart_ctrl_poll();  // does nothing without UART_CONTROL
 }
 
 /* ============================================ LCD ===================================================*/
@@ -107,7 +109,10 @@ void em_get_backbuffer(gbuffer_t* fb_back) {
 
 void em_request_pageflip() {
   lcd_wait_vsync();
+  em_flip_now();
+}
 
+void em_flip_now() {
   if (lcd_get_fb() == framebuffer[0])
     lcd_set_fb((uint16_t *) framebuffer[1]);
   else

@@ -42,7 +42,8 @@ void em_ctrl_button_state_update();
 int em_lcd_get_width();
 int em_lcd_get_height();
 void em_get_backbuffer(gbuffer_t* fb_back);
-void em_request_pageflip();
+void em_request_pageflip();  // waits for the LCD
+void em_flip_now();
 void em_lcd_backlight_set(int value);
 void em_lcd_set_vsync(bool vsync);
 

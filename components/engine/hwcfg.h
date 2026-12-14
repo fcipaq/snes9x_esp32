@@ -5,7 +5,10 @@
 // 2: Pico Held 2 v 1.3  // prototype
 // 3: Pico Held 2 v 1.4  // Released version
 
+// Can be overridden without editing this file: idf.py -DHW_CONFIG=0 ... (see CMakeLists.txt)
+#ifndef HW_CONFIG
 #define HW_CONFIG (3)
+#endif
 
 #if HW_CONFIG==0
 
@@ -27,6 +30,13 @@
 //#define DISPLAY_DRIVER "lcd_hd395003c30.h"
 
 #define DEVBOARD
+
+// Same picture orientation as on the Pico Held 2 (its LCD is mounted rotated), so that
+// the display interrupt has the same memory access pattern and speed is comparable.
+#define LCD_ROTATION
+
+// The devboard has no buttons: control the emulator over the console UART, see emumgr/uart_ctrl.h
+#define UART_CONTROL
 
 #define PIN_SD_DAT0_MISO (GPIO_NUM_39)
 #define PIN_SD_DAT1 (GPIO_NUM_40)
@@ -130,6 +140,7 @@
 
 #define PIN_STAT_LED (GPIO_NUM_33)
 
+// START and SELECT are swapped in this revision, too (see rev. 1.3): each pin keeps its pull and polarity
 #define BUTTON_MAP {\
   { BUTTON_A,     PIN_BTN_A,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_B,     PIN_BTN_B,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
@@ -139,8 +150,8 @@
   { BUTTON_RIGHT, PIN_BTN_RGHT,  0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_UP,    PIN_BTN_UP,    0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_DOWN,  PIN_BTN_DOWN,  0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
-  { BUTTON_ST,    PIN_BTN_ST,    0, GPIO_PULLDOWN_ONLY, BUTTON_PRESSED_WHEN_HI, BUTTON_DIGITAL, 0, 0 }, \
-  { BUTTON_SEL,   PIN_BTN_SEL,   0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
+  { BUTTON_ST,    PIN_BTN_SEL,   0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
+  { BUTTON_SEL,   PIN_BTN_ST,    0, GPIO_PULLDOWN_ONLY, BUTTON_PRESSED_WHEN_HI, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_L,     PIN_BTN_L,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_R,     PIN_BTN_R,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
   { BUTTON_SW,    PIN_BTN_SW,    0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL, 0, 0 }, \
@@ -277,7 +288,7 @@
   { BUTTON_RIGHT, PIN_BTN_RGHT,  0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \
   { BUTTON_UP,    PIN_BTN_UP,    0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \
   { BUTTON_DOWN,  PIN_BTN_DOWN,  0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \
-  { BUTTON_ST,    PIN_BTN_ST,    0, GPIO_PULLDOWN_ONLY, BUTTON_PRESSED_WHEN_HI, BUTTON_ANALOG,  3500, 0 }, \
+  { BUTTON_ST,    PIN_BTN_ST,    0, GPIO_PULLDOWN_ONLY, BUTTON_PRESSED_WHEN_HI, BUTTON_ANALOG,  1500, 0 }, \
   { BUTTON_SEL,   PIN_BTN_SEL,   0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \
   { BUTTON_L,     PIN_BTN_L,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \
   { BUTTON_R,     PIN_BTN_R,     0, GPIO_PULLUP_ONLY,   BUTTON_PRESSED_WHEN_LO, BUTTON_DIGITAL,    0, 0 }, \

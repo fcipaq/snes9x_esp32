@@ -47,6 +47,18 @@ typedef struct
    ClipData*   pCurrentClip;
    uint32_t    Mode7Mask;
    uint32_t    Mode7PriorityMask;
+   uint8_t     r212c;
+   uint8_t     r212d;
+   uint8_t     r2130;
+   uint8_t     r2131;
+   bool        Pseudo;
+} SGFX;
+
+/* Sprite tables, built by S9xSetupOBJ before rendering and only read while
+ * rendering. Kept out of SGFX so the render state (GFX) is small enough to give
+ * each render core its own copy (see render_core1.c). */
+typedef struct
+{
    uint8_t     OBJWidths[128];
    uint8_t     OBJVisibleTiles[128];
 
@@ -61,16 +73,53 @@ typedef struct
          uint8_t Line;
       } OBJ[32];
    } OBJLines [SNES_HEIGHT_EXTENDED];
+} SGFXOBJ;
 
-   uint8_t     r212c;
-   uint8_t     r212d;
-   uint8_t     r2130;
-   uint8_t     r2131;
-   bool        Pseudo;
-} SGFX;
+extern SGFXOBJ GFXOBJ;
+
+/* Render lines starty..endy of the current batch (everything S9xUpdateScreen does
+ * after its setup). Uses only the render state in GFX/TBG, so a second copy of the
+ * renderer with its own GFX/TBG can run it on core 1 for other lines. */
+void S9xRenderLines(uint32_t starty, uint32_t endy);
 
 /* External port interface which must be implemented or initialised for each port. */
 extern SGFX GFX;
+
+/* ----- Pico Held 2: 240 x 240 output -----
+ * The LCD shows 240 x 240 pixels. Only SNES columns 8..247 are visible, so the
+ * renderer only ever writes those columns: the screen and z buffers are 240
+ * pixels wide and GFX.Screen / GFX.ZBuffer point 8 pixels before the start of
+ * a row, so SNES x coordinates can be used unchanged. Every write is limited
+ * to [SNES_VIS_LEFT, SNES_VIS_RIGHT) through the clip windows (clip.c) and the
+ * full-row loops in gfx.c.
+ * 224 line games are centred (8 black lines above and below), 239 line games
+ * use rows 0..238 of the frame buffer. */
+#define SNES_VIS_LEFT   8
+#define SNES_VIS_RIGHT  248
+#define SNES_VIS_WIDTH  (SNES_VIS_RIGHT - SNES_VIS_LEFT)
+#define SNES_FB_HEIGHT  240
+
+/* Set by the port before each frame: the 240 x 240 frame buffer (and an
+ * optional separate sub screen buffer of the same size, NULL = use the frame
+ * buffer), and the two 240 x SNES_HEIGHT_EXTENDED z buffers. */
+extern uint8_t* S9xFrameBuffer;
+extern uint8_t* S9xSubFrameBuffer;
+extern uint8_t* S9xZBufferMem;
+extern uint8_t* S9xSubZBufferMem;
+void S9xSetFrameBuffers(uint8_t* fb, uint8_t* sub_fb);
+
+/* Where the sub screen is drawn. Sharing the frame buffer avoids the PSRAM
+ * traffic of a separate buffer (sub_fb of S9xSetFrameBuffers) and is fine for
+ * most games, but wrong in some cases of colour math. The separate buffer can
+ * cost a lot of speed (Super Mario World intro: 50 -> 25 fps even with
+ * SUBSCREEN_COLOUR_MATH), so sharing is the default. */
+enum
+{
+   SUBSCREEN_SHARED      = 0,   /* always share the frame buffer (default) */
+   SUBSCREEN_COLOUR_MATH = 1,   /* separate buffer only for batches with colour math */
+   SUBSCREEN_SEPARATE    = 2    /* always the separate buffer */
+};
+extern int S9xSubScreenMode;
 
 typedef struct
 {
@@ -100,6 +149,7 @@ typedef struct
    uint8_t* Buffer;
    uint8_t* Buffered;
    bool     DirectColourMode;
+   uint16_t* ScreenColors;   /* IPPU.ScreenColors, or a raster palette (ppu.h) */
 } SBG;
 
 typedef struct
@@ -112,7 +162,9 @@ typedef struct
    int16_t CentreY;
 } SLineMatrixData;
 
-extern SBG BG;
+extern SLineData LineData[240];
+extern SLineMatrixData LineMatrixData[240];
+extern SBG TBG;   /* tile renderer state of the current layer (was BG) */
 extern uint16_t DirectColourMaps [8][256];
 
 /* Could use BSWAP instruction on Intel port... */
@@ -176,26 +228,23 @@ static INLINE uint16_t COLOR_SUB(uint16_t C1, uint16_t C2)
 	return retval;
 }
 
-#ifdef NO_ZERO_LUT
+/* Subtract and halve. The original code looked the result up in a 128 kB table
+ * (GFX.ZERO), which this port never allocates - GFX.ZERO was NULL and any game
+ * using subtractive half colour math crashed (e.g. Donkey Kong Country). This
+ * computes exactly what the table contained (see the disabled code in
+ * S9xInitGFX): for each colour field of the index, keep it without its top bit
+ * if the top bit is set (the subtraction did not go negative), else 0. */
 static INLINE uint16_t COLOR_SUB1_2(uint16_t C1, uint16_t C2)
 {
-   // if the top bit of the color value is zero then the value is zero, otherwise its just the value
-   int C = (((C1) | RGB_HI_BITS_MASKx2) - ((C2) & RGB_REMOVE_LOW_BITS_MASK)) >> 1;
-   int r, g, b;
-   DECOMPOSE_PIXEL(C, r, g, b);
-   if (r & 0x10)
-      r = 0;
-   if (g & GREEN_HI_BIT)
-      g = 0;
-   if (b & 0x10)
-      b = 0;
-   return BUILD_PIXEL(r, g, b);
+   uint32_t C = ((((uint32_t) C1) | RGB_HI_BITS_MASKx2) - (((uint32_t) C2) & RGB_REMOVE_LOW_BITS_MASK)) >> 1;
+   uint32_t r = (C >> 11) & 0x1f;          /* BUILD_PIXEL2 layout: 5 / 6 / 5 bits */
+   uint32_t g = (C >> 5) & 0x3f;
+   uint32_t b = C & 0x1f;
+   r = (r & 0x10) ? (r & ~0x10u) : 0;
+   g = (g & GREEN_HI_BIT) ? (g & ~(uint32_t) GREEN_HI_BIT) : 0;
+   b = (b & 0x10) ? (b & ~0x10u) : 0;
+   return (uint16_t) BUILD_PIXEL2(r, g, b);
 }
-#else
-#define COLOR_SUB1_2(C1, C2) \
-GFX.ZERO [(((C1) | RGB_HI_BITS_MASKx2) - \
-           ((C2) & RGB_REMOVE_LOW_BITS_MASK)) >> 1]
-#endif
 
 typedef void (*NormalTileRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount);
 typedef void (*ClippedTileRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount);

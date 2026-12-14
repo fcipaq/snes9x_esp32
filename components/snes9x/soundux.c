@@ -5,15 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <stdio.h>
 
+
+#include "platform.h"
 #include "snes9x.h"
 #include "soundux.h"
 #include "apu.h"
 #include "memmap.h"
 #include "cpuexec.h"
-
-#include "esp_heap_caps.h"
 
 #define CLIP16(v) \
 (v) = (((v) <= -32768) ? -32768 : (((v) >= 32767) ? 32767 : (v)))
@@ -349,7 +348,7 @@ void S9xSetSoundType(int32_t channel, int32_t type_of_sound)
    SoundData.channels[channel].type = type_of_sound;
 }
 
-void DecodeBlock(Channel* ch)
+void __not_in_flash_func(DecodeBlock)(Channel* ch)
 {
    int32_t out;
    uint8_t filter;
@@ -452,7 +451,7 @@ void DecodeBlock(Channel* ch)
    ch->block_pointer += 9;
 }
 
-static INLINE void MixStereo(int32_t sample_count)
+static INLINE void __not_in_flash_func(MixStereo)(int32_t sample_count)
 {
    int32_t pitch_mod = SoundData.pitch_mod & ~APU.DSP[APU_NON];
 
@@ -1017,17 +1016,13 @@ bool S9xInitSound(int32_t buffer_ms, int32_t lag_ms)
    size_t sample_rate = Settings.SoundPlaybackRate * 2;
    size_t sample_count = (buffer_ms * sample_rate / 1000);
 
-   if (sample_count < sample_rate / 50)
-      sample_count = sample_rate / 50;
+   if (sample_count < sample_rate / 45)  // add a little margin of approx. 10%
+      sample_count = sample_rate / 45;  
 
-   wave = heap_caps_malloc(sample_count * sizeof(wave[0]), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-   assert(wave);
-   MixBuffer = heap_caps_malloc(sample_count * sizeof(MixBuffer[0]), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-   assert(MixBuffer);
-   EchoBuffer = heap_caps_malloc(sample_count * sizeof(EchoBuffer[0]), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-   assert(EchoBuffer);
-   Echo = heap_caps_malloc(24000 * sizeof(Echo[0]), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-   assert(Echo);
+   wave = sfe_mem_calloc(sample_count, sizeof(wave[0]));
+   MixBuffer = sfe_mem_calloc(sample_count, sizeof(MixBuffer[0]));
+   EchoBuffer = sfe_mem_calloc(sample_count, sizeof(EchoBuffer[0]));
+   Echo = sfe_mem_calloc(24000, sizeof(Echo[0]));
    so.playback_rate = 0;
    S9xResetSound(true);
 

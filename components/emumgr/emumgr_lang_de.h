@@ -68,6 +68,7 @@
 #define STR_SUBSCREEN_MEM "Subscreen-Speicher"
 #define STR_SUBSCREEN_PSRAM "PSRAM"
 #define STR_SUBSCREEN_SHARED "geteilt"
+#define STR_SUBSCREEN_AUTO "PSRAM bei Farbmischung"
 
 #define STR_REGION "Region"
 #define STR_PAL "PAL"

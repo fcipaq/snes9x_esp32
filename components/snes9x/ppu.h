@@ -17,6 +17,18 @@ extern uint8_t  GetBank;
 #define MAX_4BIT_TILES 2048
 #define MAX_8BIT_TILES 1024
 
+/* Tile cache: separate slots (and "cached" flags) per colour depth, so tiles of
+ * different depth never evict each other and two cores can render different
+ * layers at the same time. 7168 slots x 64 bytes fit in the 512 kB cache. */
+#define TILE_CACHE_BASE(depth) ((depth) == TILE_2BIT ? 0 : (depth) == TILE_4BIT ? MAX_2BIT_TILES : MAX_2BIT_TILES + MAX_4BIT_TILES)
+#define TILE_CACHE_SLOTS       (MAX_2BIT_TILES + MAX_4BIT_TILES + MAX_8BIT_TILES)
+#define INVALIDATE_TILE_CACHE(address) \
+   do { \
+      IPPU.TileCached[(address) >> 4] = false; \
+      IPPU.TileCached[MAX_2BIT_TILES + ((address) >> 5)] = false; \
+      IPPU.TileCached[MAX_2BIT_TILES + MAX_4BIT_TILES + ((address) >> 6)] = false; \
+   } while (0)
+
 #define PPU_H_BEAM_IRQ_SOURCE (1 << 0)
 #define PPU_V_BEAM_IRQ_SOURCE (1 << 1)
 #define GSU_IRQ_SOURCE        (1 << 2)
@@ -244,10 +256,26 @@ extern SnesModel M2SNES;
 void JustifierButtons(uint32_t*);
 bool JustifierOffscreen(void);
 
+#ifdef FLUSH_STATS   /* host test only: which register write starts a new render batch */
+extern uint32_t S9xFlushReg, S9xFlushCount[0x101], S9xFlushCG[256];
+#endif
+
 static INLINE void FLUSH_REDRAW(void)
 {
    if (IPPU.PreviousLine != IPPU.CurrentLine)
+   {
+#ifdef FLUSH_STATS
+      {
+         extern uint32_t S9xFlushLines[5];
+         uint32_t n = IPPU.CurrentLine - IPPU.PreviousLine;
+         S9xFlushLines[n < 4 ? 0 : n < 8 ? 1 : n < 16 ? 2 : n < 64 ? 3 : 4] += n;
+      }
+      S9xFlushCount[S9xFlushReg == 0x100 ? 0x100 : S9xFlushReg & 0xff]++;
+      if ((S9xFlushReg & 0xff) == 0x22)
+         S9xFlushCG[PPU.CGADD & 0xff]++;
+#endif
       S9xUpdateScreen();
+   }
 }
 
 static INLINE void REGISTER_2104(uint8_t byte)
@@ -357,9 +385,7 @@ static INLINE void REGISTER_2118(uint8_t Byte)
    }
    else
       Memory.VRAM[address = (PPU.VMA.Address << 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -370,9 +396,7 @@ static INLINE void REGISTER_2118_tile(uint8_t Byte)
    uint32_t rem = PPU.VMA.Address & PPU.VMA.Mask1;
    address = (((PPU.VMA.Address & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3)) << 1) & 0xffff;
    Memory.VRAM [address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -381,9 +405,7 @@ static INLINE void REGISTER_2118_linear(uint8_t Byte)
 {
    uint32_t address = (PPU.VMA.Address << 1) & 0xFFFF;
    Memory.VRAM[address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -399,9 +421,7 @@ static INLINE void REGISTER_2119(uint8_t Byte)
    }
    else
       Memory.VRAM[address = ((PPU.VMA.Address << 1) + 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -411,9 +431,7 @@ static INLINE void REGISTER_2119_tile(uint8_t Byte)
    uint32_t rem = PPU.VMA.Address & PPU.VMA.Mask1;
    uint32_t address = ((((PPU.VMA.Address & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3)) << 1) + 1) & 0xFFFF;
    Memory.VRAM [address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -422,11 +440,56 @@ static INLINE void REGISTER_2119_linear(uint8_t Byte)
 {
    uint32_t address;
    Memory.VRAM[address = ((PPU.VMA.Address << 1) + 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   INVALIDATE_TILE_CACHE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
+}
+
+/* Pico Held 2: backdrop colour (palette colour 0) per line. Games draw colour gradients
+ * by rewriting colour 0 every line or two (e.g. Maui Mallard: 120 times per frame);
+ * snes9x used to start a new render batch for each write. Colour 0 is only used for the
+ * backdrop (tile pixel value 0 is transparent), so the renderer takes it per line from
+ * this table instead: S9xBackdropLine[y] = IPPU.ScreenColors[0] valid for line y,
+ * filled up to S9xBackdropFrom (exclusive). */
+extern uint16_t S9xBackdropLine[256];
+extern uint32_t S9xBackdropFrom;
+
+static INLINE void S9xBackdropRecord(uint32_t upto)
+{
+   uint16_t c = IPPU.ScreenColors [0];
+   if (upto > 256)
+      upto = 256;
+   while (S9xBackdropFrom < upto)
+      S9xBackdropLine[S9xBackdropFrom++] = c;
+}
+
+/* Raster palettes: games also draw gradients by rewriting other colours every few
+ * lines (Donkey Kong Country: 60 times per frame, always colours 1..15). Changes
+ * within one 16 colour palette do not start a new render batch either. Every run of
+ * lines with constant colours gets a snapshot of that palette, and tiles that use a
+ * changed colour are drawn in pieces (DrawTileRaster in gfx.c). Only written between
+ * batches, so both render cores can read it. */
+#define RASTER_PAL_MAX 96
+typedef struct
+{
+   uint32_t Runs;                         /* completed runs of lines, 0 = not in use */
+   uint32_t Palette;                      /* palette colours 16 * Palette .. + 15 */
+   uint32_t Changed;                      /* bit n: colour n changes within the batch */
+   int32_t  From;                         /* first line of the current run */
+   uint8_t  Run [256];                    /* line -> run */
+   uint16_t Colors [RASTER_PAL_MAX][16];  /* run -> colours */
+} SRasterPalette;
+extern SRasterPalette S9xRaster;
+bool S9xRasterRecord(uint8_t C);
+void S9xRasterCloseRun(int32_t upto);
+
+/* before changing palette colour C: colour 0 only needs the lines so far recorded */
+static INLINE void FLUSH_REDRAW_CGRAM(uint8_t C)
+{
+   if (C == 0)
+      S9xBackdropRecord(IPPU.CurrentLine);
+   else if (IPPU.PreviousLine != IPPU.CurrentLine && !S9xRasterRecord(C))
+      FLUSH_REDRAW();
 }
 
 static INLINE void REGISTER_2122(uint8_t Byte)
@@ -435,7 +498,7 @@ static INLINE void REGISTER_2122(uint8_t Byte)
    {
       if ((Byte & 0x7f) != (PPU.CGDATA[PPU.CGADD] >> 8))
       {
-         FLUSH_REDRAW();
+         FLUSH_REDRAW_CGRAM(PPU.CGADD);
          PPU.CGDATA[PPU.CGADD] &= 0x00FF;
          PPU.CGDATA[PPU.CGADD] |= (Byte & 0x7f) << 8;
          IPPU.ColorsChanged = true;
@@ -447,7 +510,7 @@ static INLINE void REGISTER_2122(uint8_t Byte)
    }
    else if (Byte != (uint8_t)(PPU.CGDATA[PPU.CGADD] & 0xff))
    {
-      FLUSH_REDRAW();
+      FLUSH_REDRAW_CGRAM(PPU.CGADD);
       PPU.CGDATA[PPU.CGADD] &= 0x7F00;
       PPU.CGDATA[PPU.CGADD] |= Byte;
       IPPU.ColorsChanged = true;
@@ -460,7 +523,8 @@ static INLINE void REGISTER_2122(uint8_t Byte)
 
 static INLINE void REGISTER_2180(uint8_t Byte)
 {
-   Memory.RAM[PPU.WRAM++] = Byte;
+   *WRAM_PTR(PPU.WRAM) = Byte;
+   PPU.WRAM++;
    PPU.WRAM &= 0x1FFFF;
    Memory.FillRAM [0x2180] = Byte;
 }

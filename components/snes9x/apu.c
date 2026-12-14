@@ -2,6 +2,7 @@
 
 #ifndef USE_BLARGG_APU
 
+#include "platform.h"
 #include "snes9x.h"
 #include "spc700.h"
 #include "apu.h"
@@ -9,13 +10,11 @@
 #include "soundux.h"
 #include "cpuexec.h"
 
-#include "esp_heap_caps.h"
-
 extern int32_t NoiseFreq[32];
 
 bool S9xInitAPU()
 {
-   IAPU.RAM = (uint8_t*) heap_caps_malloc(0x10000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+   IAPU.RAM = (uint8_t*) sfe_mem_malloc(0x10000);
 
    if (!IAPU.RAM)
    {
@@ -30,7 +29,7 @@ void S9xDeinitAPU()
 {
    if (IAPU.RAM)
    {
-      free(IAPU.RAM);
+      sfe_mem_free(IAPU.RAM);
       IAPU.RAM = NULL;
    }
 }
@@ -413,7 +412,7 @@ void S9xSetAPUControl(uint8_t byte)
    IAPU.RAM [0xf1] = byte;
 }
 
-uint8_t S9xGetAPUDSP()
+uint8_t __not_in_flash_func(S9xGetAPUDSP)()
 {
    uint8_t reg = IAPU.RAM [0xf2] & 0x7f;
    uint8_t byte = APU.DSP [reg];

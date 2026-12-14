@@ -1,0 +1,12 @@
+# Build output (also build_devboard etc.)
+/build*/
+sdkconfig.old
+
+# Editor and tools
+.cache/
+.vscode/
+.clangd
+__pycache__/
+
+# LCD driver for Pico Held 2 v1.2: not allowed to be published
+lcd_dxq3d9502.h

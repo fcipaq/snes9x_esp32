@@ -122,13 +122,13 @@ int supply_type_last = -1;
 
 #define FILE_READ_CHUNK_SIZE (2048)
 
-#define DRAW_BATTERY_X (219)
-#define DRAW_BATTERY_Y (10)
+#define DRAW_BATTERY_X (211)  // 240 pixel wide frame buffer (was 219 in the 256 wide one, of which 8..247 were visible)
+#define DRAW_BATTERY_Y (5)
 #define BAT_CRIT_BLINK_DURATION (500)
 #define BROWNOUT_DELAY (120000)  // time to shutdown system
 
 #define SAVESTATE_DIRECTORY "roms/snes/save/"
-#define ROM_DIRECTORY "roms/snes/"
+#define ROM_DIRECTORY EMUMGR_ROM_DIRECTORY
 #define MAX_NUM_SAVESTATES (6)
 
 #define SUCCESS 0
@@ -236,6 +236,8 @@ const char* str_subscreen_psram =  STR_SUBSCREEN_PSRAM;
 
 const char* str_subscreen_shared =  STR_SUBSCREEN_SHARED;
 
+const char* str_subscreen_auto =  STR_SUBSCREEN_AUTO;
+
 const char* str_vsync = STR_VSYNC;
 
 const char str_loading[] = {  STR_LOADING"\0"\
@@ -280,7 +282,7 @@ void stars_draw(gbuffer_t fb) {
 
   for (int i = 0; i < NUM_STARS; i++) {
     stars_x[i] += stars_speed[i];
-    if (stars_x[i] > 247)
+    if (stars_x[i] >= em_lcd_get_width())  // must stay inside the row (240 pixel wide frame buffer)
       stars_x[i] = 0;
   }
 
@@ -444,6 +446,8 @@ int save_state_handler(char *filename)
 
   uint32_t bw;
 
+  S9xLowRAMSyncToRAM();  // the first 8 kB of WRAM are kept in internal RAM
+
   fr = em_f_write((uint8_t*) &CPU, sizeof(CPU), &bw);
   if (!fr || (bw != sizeof(CPU))) {
     ret = ERR_SD_WRITING;
@@ -571,14 +575,24 @@ int screenshot_saver(char *filename, gbuffer_t fb)
           buf_dst[x + y * SNES_WIDTH / 2] = a;
   }
   #else
+  // The frame buffer is 240 x 240: SNES columns 8..247, 224 line games centred (8 rows down).
+  // The thumbnail stays 128 x 112 (half of 256 x 224); the invisible columns at each side are black.
+  {
+  const int src_w = gbuf_get_width(fb);
+  const int src_h = gbuf_get_height(fb);
+  const int ofs_x = (SNES_WIDTH - src_w) / 2;   // 8
+  const int ofs_y = (src_h - SNES_HEIGHT) / 2;  // 8
   for (int y = 0; y < SNES_HEIGHT / 2; y++)
     for (int x = 0; x < SNES_WIDTH / 2; x++) {
-      uint16_t a = buf_src[x * 2 + y * 2 * SNES_WIDTH];
+      const int sx = x * 2 - ofs_x;
+      const int sy = y * 2 + ofs_y;
+      uint16_t a = (sx >= 0 && sx < src_w && sy >= 0 && sy < src_h) ? buf_src[sx + sy * src_w] : 0;
       // suppress chroma key
       if (a == 0xf81f)
         a = 0xf81e;
       buf_dst[x + y * SNES_WIDTH / 2] = a;
     }
+  }
   #endif
 
   size = SNES_WIDTH / 2 * SNES_HEIGHT / 2 * 2;
@@ -606,6 +620,7 @@ int load_state_handler(char *filename)
   int ret = SUCCESS;
   uint32_t br;
   bool fr;
+  uint8_t* apu_ram;
 
   em_printf("Loadstate handler called. File: %s..\n", filename);
 
@@ -651,6 +666,7 @@ int load_state_handler(char *filename)
     ret = ERR_SD_READING;
     goto bailout;
   }
+  S9xLowRAMSyncFromRAM();  // the first 8 kB of WRAM are kept in internal RAM
   fr = em_f_read((uint8_t*) Memory.SRAM, SRAM_SIZE, &br);
   if (!fr || (br != SRAM_SIZE)) {
     ret = ERR_SD_READING;
@@ -666,7 +682,9 @@ int load_state_handler(char *filename)
     ret = ERR_SD_READING;
     goto bailout;
   }
+  apu_ram = IAPU.RAM;  // the file holds the addresses of the machine and build that saved it
   fr = em_f_read((uint8_t*) &IAPU, sizeof(IAPU), &br);
+  S9xRelocateAPUPointers(apu_ram);  // also on failure: IAPU.RAM must stay valid
   if (!fr || (br != sizeof(IAPU))) {
     ret = ERR_SD_READING;
     goto bailout;
@@ -1651,6 +1669,36 @@ int copy_rom_to_flash(gbuffer_t fb) {
 }
 #endif
 
+int emumgr_start_rom(char* filename, gbuffer_t fb) {
+  int ret = load_rom_from_sd(filename, fb);
+  if (ret != 0) {
+    em_printf("load_rom_from_sd return %d\n", ret);
+    return ret;
+  }
+
+#if 0
+  em_flush_cache();
+#endif
+
+  Memory.ROM_is_writable = true;
+
+#if 0
+  copy_rom_to_flash(fb);
+#endif
+
+  S9xReset();
+
+  if (!LoadROM(NULL))
+    return ERR_LOAD_ROM;
+
+  rom_loaded = ROM_LOADED;
+
+  for (int i = 0; i < SRAM_SIZE; i++)
+    Memory.SRAM[i] = 0;
+
+  return 0;
+}
+
 int menu_loadfile(gbuffer_t fb) {
   int res = 0;
   int ret = 0;
@@ -1693,33 +1741,7 @@ int menu_loadfile(gbuffer_t fb) {
 
   em_printf("filename to load is: %s\n", filename);
 
-  ret = load_rom_from_sd(filename, fb);
-  if (ret != 0) {
-    em_printf("load_rom_from_sd return %d\n", ret);
-    goto bailout;
-  }
-
-#if 0
-  em_flush_cache();
-#endif
-
-  Memory.ROM_is_writable = true;
-
-#if 0
-  copy_rom_to_flash(fb);
-#endif
-
-  S9xReset();
-
-  if (!LoadROM(NULL)) {
-    ret = ERR_LOAD_ROM;
-    goto bailout;
-  }
-
-  rom_loaded = ROM_LOADED;
- 
-  for (int i = 0; i < SRAM_SIZE; i++)
-    Memory.SRAM[i] = 0;
+  ret = emumgr_start_rom(filename, fb);
 
  bailout:
 
@@ -1804,7 +1826,7 @@ void emumgr_menu(gbuffer_t fb) {
     return;
   }
 
-  if (gbuf_create(&fb_saved, SNES_WIDTH, em_lcd_get_height(), (void*) em_psram_malloc(SNES_WIDTH * em_lcd_get_height() * 2)) != BUF_SUCCESS) {
+  if (gbuf_create(&fb_saved, em_lcd_get_width(), em_lcd_get_height(), (void*) em_psram_malloc(em_lcd_get_width() * em_lcd_get_height() * 2)) != BUF_SUCCESS) {
     em_printf("Error: Cannot allocate PSRAM\n");
     return;
   }
@@ -2032,12 +2054,15 @@ void emumgr_menu(gbuffer_t fb) {
 
             break;
           case 3:
-            emulator_state.psram_subscreen = !emulator_state.psram_subscreen;
+            // shared (default) -> PSRAM for colour math -> PSRAM -> ...  (SUBSCREEN_* in snes9x/gfx.h)
+            emulator_state.subscreen_mode = (emulator_state.subscreen_mode + 1) % 3;
 
             strcpy(char_tmp, str_subscreen_mem);
             strcat(char_tmp, ": ");
-            if (emulator_state.psram_subscreen)
+            if (emulator_state.subscreen_mode == SUBSCREEN_SEPARATE)
               strcat(char_tmp, str_subscreen_psram);
+            else if (emulator_state.subscreen_mode == SUBSCREEN_COLOUR_MATH)
+              strcat(char_tmp, str_subscreen_auto);
             else
               strcat(char_tmp, str_subscreen_shared);
             char_tmp[strlen(char_tmp) + 1] = terminatorstring;

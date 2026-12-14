@@ -49,7 +49,12 @@ void S9xDoDMA(uint8_t Channel)
       case 0x18:
       case 0x19:
          if (IPPU.RenderThisFrame)
+         {
+#ifdef FLUSH_STATS
+            S9xFlushReg = 0x2118;   /* VRAM DMA */
+#endif
             FLUSH_REDRAW();
+         }
          break;
    }
 
@@ -77,6 +82,12 @@ void S9xDoDMA(uint8_t Channel)
 
       if (!base)
          base = Memory.ROM;
+      else if (base == S9xLowRAM && (inc > 0 ? (uint32_t) p + count > LOWRAM_SIZE : inc < 0 && (uint32_t) p + 1 < (uint32_t) count))
+      {
+         /* rare: the transfer leaves the 8 kB in SRAM - read it from a complete copy of WRAM instead */
+         S9xLowRAMSyncToRAM();
+         base = Memory.RAM;
+      }
 
       if (inc > 0)
          d->AAddress += count;

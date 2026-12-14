@@ -9,7 +9,7 @@
 #include "display.h"
 #include "srtc.h"
 
-#include "esp_attr.h"
+#include "platform.h"
 
 extern uint8_t mul_brightness [16][32];
 
@@ -99,8 +99,53 @@ void S9xFixColourBrightness()
 /* S9xSetPPU()                                                                */
 /* This function sets a PPU Register to a specific byte                       */
 /******************************************************************************/
-IRAM_ATTR void S9xSetPPU(uint8_t Byte, uint16_t Address)
+uint16_t S9xBackdropLine[256];
+uint32_t S9xBackdropFrom;
+SRasterPalette S9xRaster;
+
+/* end the current run of lines (exclusive upto) with the colours as they are now */
+void S9xRasterCloseRun(int32_t upto)
 {
+   if (upto <= S9xRaster.From)   /* the screen height was reduced in the middle of the frame */
+      return;
+   memcpy(S9xRaster.Colors [S9xRaster.Runs], &IPPU.ScreenColors [S9xRaster.Palette << 4], sizeof(S9xRaster.Colors [0]));
+   memset(&S9xRaster.Run [S9xRaster.From], S9xRaster.Runs, upto - S9xRaster.From);
+   S9xRaster.From = upto;
+   S9xRaster.Runs++;
+}
+
+/* Colour C is about to change within a batch of lines. Returns false if the lines so
+ * far have to be rendered first. */
+bool S9xRasterRecord(uint8_t C)
+{
+   if (!S9xRaster.Runs)
+   {
+      /* tiles with up to 16 colours only, no mosaic, no hi-res, no Mode 7 */
+      if (PPU.BGMode > 2 || PPU.Mosaic > 1)
+         return false;
+      S9xRaster.Palette = C >> 4;
+      S9xRaster.Changed = 0;
+      S9xRaster.From = IPPU.PreviousLine;
+   }
+   else if (S9xRaster.Palette != C >> 4)
+      return false;
+
+   if (S9xRaster.From != IPPU.CurrentLine)
+   {
+      /* one run is left for the end of the batch */
+      if (S9xRaster.Runs >= RASTER_PAL_MAX - 1 || IPPU.CurrentLine > 256)
+         return false;
+      S9xRasterCloseRun(IPPU.CurrentLine);
+   }
+   S9xRaster.Changed |= 1u << (C & 15);
+   return true;
+}
+
+void __not_in_flash_func(S9xSetPPU)(uint8_t Byte, uint16_t Address)
+{
+#ifdef FLUSH_STATS
+   S9xFlushReg = Address;
+#endif
    if (Address <= 0x2183)
    {
       switch (Address)
@@ -585,10 +630,16 @@ IRAM_ATTR void S9xSetPPU(uint8_t Byte, uint16_t Address)
       case 0x217e:
       case 0x217f:
 #ifndef USE_BLARGG_APU
+#if APU_ON_CORE1
+         S9xAPUSync();
+#endif
          Memory.FillRAM [Address] = Byte;
          IAPU.RAM [(Address & 3) + 0xf4] = Byte;
          IAPU.APUExecuting = Settings.APUEnabled;
          IAPU.WaitCounter++;
+#if APU_ON_CORE1
+         S9xAPUPortWriteDone();
+#endif
 #else
          S9xAPUWritePort(Address & 3, Byte);
 #endif /* #ifndef USE_BLARGG_APU */
@@ -625,7 +676,7 @@ IRAM_ATTR void S9xSetPPU(uint8_t Byte, uint16_t Address)
 /* S9xGetPPU()                                                                */
 /* This function retrieves a PPU Register                                     */
 /******************************************************************************/
-IRAM_ATTR uint8_t S9xGetPPU(uint16_t Address)
+uint8_t S9xGetPPU(uint16_t Address)
 {
    uint8_t byte;
    if (Address < 0x2100) /* not a real PPU reg */
@@ -834,6 +885,9 @@ IRAM_ATTR uint8_t S9xGetPPU(uint16_t Address)
       case 0x217e:
       case 0x217f:
 #ifndef USE_BLARGG_APU
+#if APU_ON_CORE1
+         S9xAPUSync();
+#endif
          IAPU.APUExecuting = Settings.APUEnabled;
          IAPU.WaitCounter++;
 
@@ -864,7 +918,8 @@ IRAM_ATTR uint8_t S9xGetPPU(uint16_t Address)
          return S9xAPUReadPort(Address & 3);
 #endif /* #ifndef USE_BLARGG_APU */
       case 0x2180: /* Read WRAM */
-         byte = Memory.RAM [PPU.WRAM++];
+         byte = *WRAM_PTR(PPU.WRAM);
+         PPU.WRAM++;
          PPU.WRAM &= 0x1FFFF;
          return byte;
       default:
@@ -914,7 +969,7 @@ IRAM_ATTR uint8_t S9xGetPPU(uint16_t Address)
 /* S9xSetCPU()                                                                */
 /* This function sets a CPU/DMA Register to a specific byte                   */
 /******************************************************************************/
-IRAM_ATTR void S9xSetCPU(uint8_t byte, uint16_t Address)
+void S9xSetCPU(uint8_t byte, uint16_t Address)
 {
    int32_t d;
 
@@ -1344,7 +1399,7 @@ IRAM_ATTR void S9xSetCPU(uint8_t byte, uint16_t Address)
 /* S9xGetCPU()                                                                */
 /* This function retrieves a CPU/DMA Register                                 */
 /******************************************************************************/
-IRAM_ATTR uint8_t S9xGetCPU(uint16_t Address)
+uint8_t S9xGetCPU(uint16_t Address)
 {
    int32_t d;
    uint8_t byte;
@@ -1689,7 +1744,7 @@ static void CommonPPUReset()
    IPPU.RenderThisFrame = true;
    IPPU.DirectColourMapsNeedRebuild = true;
    IPPU.FrameCount = 0;
-   memset(IPPU.TileCached, 0, MAX_2BIT_TILES);
+   memset(IPPU.TileCached, 0, TILE_CACHE_SLOTS);
    IPPU.FirstVRAMRead = false;
    IPPU.Interlace = false;
    IPPU.DoubleWidthPixels = false;

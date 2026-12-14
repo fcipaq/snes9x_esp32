@@ -1,5 +1,6 @@
 /* This file is part of Snes9x. See LICENSE file. */
 
+#include "platform.h"
 #include "snes9x.h"
 #include "memmap.h"
 #include "cpuops.h"
@@ -9,9 +10,8 @@
 #include "apu.h"
 #include "dma.h"
 
-#include "esp_attr.h"
 
-void S9xMainLoop()
+void __not_in_flash_func(S9xMainLoop)()
 {
 #ifdef LAGFIX
    do
@@ -74,8 +74,8 @@ void S9xMainLoop()
       } while(true);
 
       ICPU.Registers.PC = CPU.PC - CPU.PCBase;
-#ifndef USE_BLARGG_APU
-      IAPU.Registers.PC = IAPU.PC - IAPU.RAM;
+#if !defined(USE_BLARGG_APU) && !APU_ON_CORE1
+      IAPU.Registers.PC = IAPU.PC - IAPU.RAM;   /* done in S9xAPUCore1Pause() otherwise */
 #endif
 
 #ifdef LAGFIX
@@ -83,7 +83,7 @@ void S9xMainLoop()
       {
 #endif
          S9xPackStatus();
-#ifndef USE_BLARGG_APU
+#if !defined(USE_BLARGG_APU) && !APU_ON_CORE1
          S9xAPUPackStatus();
 #endif
          CPU.Flags &= ~SCAN_KEYS_FLAG;
@@ -118,7 +118,7 @@ void S9xClearIRQ(uint32_t source)
    CLEAR_IRQ_SOURCE(source);
 }
 
-void S9xDoHBlankProcessing()
+void __not_in_flash_func(S9xDoHBlankProcessing)()
 {
    CPU.WaitCounter++;
    switch (CPU.WhichEvent)
@@ -128,7 +128,11 @@ void S9xDoHBlankProcessing()
          IPPU.HDMA = S9xDoHDMA(IPPU.HDMA);
       break;
    case HBLANK_END_EVENT:
-#ifndef USE_BLARGG_APU
+#if APU_ON_CORE1
+      /* keep the absolute CPU time continuous; the APU on core 1 rebases itself */
+      CPU.Cycles -= Settings.H_Max;
+      S9xCPULineBase += Settings.H_Max;
+#elif !defined(USE_BLARGG_APU)
       CPU.Cycles -= Settings.H_Max;
       if (IAPU.APUExecuting)
          APU.Cycles -= Settings.H_Max;
@@ -199,7 +203,7 @@ void S9xDoHBlankProcessing()
       }
       if (CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter < PPU.ScreenHeight + FIRST_VISIBLE_LINE)
          RenderLine(CPU.V_Counter - FIRST_VISIBLE_LINE);
-#ifndef USE_BLARGG_APU
+#if !defined(USE_BLARGG_APU) && !APU_ON_CORE1   /* timers are clocked on core 1 otherwise */
       if (APU.TimerEnabled [2])
       {
          APU.Timer [2] += 4;

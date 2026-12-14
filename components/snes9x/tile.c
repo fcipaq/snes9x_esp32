@@ -8,7 +8,7 @@
 #include "gfx.h"
 #include "tile.h"
 
-#include "esp_attr.h"
+#include "platform.h"
 
 static uint32_t HeadMask [4] =
 {
@@ -27,12 +27,19 @@ static uint32_t TailMask [5] =
 #endif
 };
 
-static uint32_t odd_high[4][16];
-static uint32_t odd_low[4][16];
-static uint32_t even_high[4][16];
-static uint32_t even_low[4][16];
+/* built once by S9xBuildTileBitmasks, shared by both render cores */
+extern uint32_t odd_high[4][16];
+extern uint32_t odd_low[4][16];
+extern uint32_t even_high[4][16];
+extern uint32_t even_low[4][16];
+#ifndef RENDER_CORE1_COPY
+uint32_t odd_high[4][16];
+uint32_t odd_low[4][16];
+uint32_t even_high[4][16];
+uint32_t even_low[4][16];
+#endif
 
-IRAM_ATTR void S9xBuildTileBitmasks(void)
+void S9xBuildTileBitmasks(void)
 {
    uint32_t r, g, b;
    uint32_t PixelOdd = 1;
@@ -130,7 +137,7 @@ IRAM_ATTR void S9xBuildTileBitmasks(void)
    }
 }
 
-IRAM_ATTR static uint8_t ConvertTile(uint8_t* pCache, uint32_t TileAddr)
+static uint8_t __not_in_flash_func(ConvertTile)(uint8_t* pCache, uint32_t TileAddr)
 {
    uint8_t* tp = &Memory.VRAM[TileAddr];
    uint32_t* p = (uint32_t*) pCache;
@@ -140,7 +147,7 @@ IRAM_ATTR static uint8_t ConvertTile(uint8_t* pCache, uint32_t TileAddr)
    uint32_t p2;
    uint8_t pix;
 
-   switch (BG.BitShift)
+   switch (TBG.BitShift)
    {
    case 8:
       for (line = 8; line != 0; line--, tp += 2)
@@ -240,12 +247,12 @@ IRAM_ATTR static uint8_t ConvertTile(uint8_t* pCache, uint32_t TileAddr)
       }
       break;
    }
-   return non_zero ? (0x10|BG.Depth) : BLANK_TILE;
+   return non_zero ? (0x10|TBG.Depth) : BLANK_TILE;
 }
 
 #define PLOT_PIXEL(screen, pixel) (pixel)
 
-IRAM_ATTR static INLINE void WRITE_4PIXELS16(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void __not_in_flash_func(WRITE_4PIXELS16)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
 #if defined(__MIPSEL) && defined(__GNUC__) && !defined(NO_ASM)
 	uint16_t *Screen = (uint16_t *) GFX.S + Offset;
@@ -332,7 +339,7 @@ IRAM_ATTR static INLINE void WRITE_4PIXELS16(int32_t Offset, uint8_t* Pixels, ui
 #endif
 }
 
-IRAM_ATTR static INLINE void WRITE_4PIXELS16_FLIPPED(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void __not_in_flash_func(WRITE_4PIXELS16_FLIPPED)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
 #if defined(__MIPSEL) && defined(__GNUC__) && !defined(NO_ASM)
 	uint16_t *Screen = (uint16_t *) GFX.S + Offset;
@@ -419,7 +426,7 @@ IRAM_ATTR static INLINE void WRITE_4PIXELS16_FLIPPED(int32_t Offset, uint8_t* Pi
 #endif
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_HALFWIDTH(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_HALFWIDTH(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -427,7 +434,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_HALFWIDTH(int32_t Offset, uint8_t* Pixels,
 
    for (N = 0; N < 4; N += 2)
    {
-      if (GFX.Z1 > Depth [N] && (Pixel = Pixels[N]))
+      if (GFX.Z1 > Depth [N >> 1] && (Pixel = Pixels[N]))
       {
          Screen [N >> 1] = ScreenColors [Pixel];
          Depth [N >> 1] = GFX.Z2;
@@ -435,7 +442,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_HALFWIDTH(int32_t Offset, uint8_t* Pixels,
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_HALFWIDTH(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_FLIPPED_HALFWIDTH(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -443,7 +450,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_HALFWIDTH(int32_t Offset, uint8_t*
 
    for (N = 0; N < 4; N += 2)
    {
-      if (GFX.Z1 > Depth [N] && (Pixel = Pixels[2 - N]))
+      if (GFX.Z1 > Depth [N >> 1] && (Pixel = Pixels[2 - N]))
       {
          Screen [N >> 1] = ScreenColors [Pixel];
          Depth [N >> 1] = GFX.Z2;
@@ -451,7 +458,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_HALFWIDTH(int32_t Offset, uint8_t*
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -467,7 +474,7 @@ IRAM_ATTR static void WRITE_4PIXELS16x2(int32_t Offset, uint8_t* Pixels, uint16_
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPEDx2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_FLIPPEDx2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -483,7 +490,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPEDx2(int32_t Offset, uint8_t* Pixels,
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16x2x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16x2x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -499,7 +506,7 @@ IRAM_ATTR static void WRITE_4PIXELS16x2x2(int32_t Offset, uint8_t* Pixels, uint1
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPEDx2x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_FLIPPEDx2x2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -515,7 +522,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPEDx2x2(int32_t Offset, uint8_t* Pixel
    }
 }
 
-IRAM_ATTR void DrawTile16(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawTile16)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -523,7 +530,7 @@ IRAM_ATTR void DrawTile16(uint32_t Tile, int32_t Offset, uint32_t StartLine, uin
    RENDER_TILE(WRITE_4PIXELS16, WRITE_4PIXELS16_FLIPPED, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawClippedTile16)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -542,7 +549,7 @@ void DrawTile16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint
    RENDER_TILE(WRITE_4PIXELS16_HALFWIDTH, WRITE_4PIXELS16_FLIPPED_HALFWIDTH, 2);
 }
 
-IRAM_ATTR void DrawClippedTile16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -553,7 +560,7 @@ IRAM_ATTR void DrawClippedTile16HalfWidth(uint32_t Tile, int32_t Offset, uint32_
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_HALFWIDTH, WRITE_4PIXELS16_FLIPPED_HALFWIDTH, 2);
 }
 
-IRAM_ATTR void DrawTile16x2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void DrawTile16x2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -561,7 +568,7 @@ IRAM_ATTR void DrawTile16x2(uint32_t Tile, int32_t Offset, uint32_t StartLine, u
    RENDER_TILE(WRITE_4PIXELS16x2, WRITE_4PIXELS16_FLIPPEDx2, 8);
 }
 
-IRAM_ATTR void DrawClippedTile16x2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16x2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -572,7 +579,7 @@ IRAM_ATTR void DrawClippedTile16x2(uint32_t Tile, int32_t Offset, uint32_t Start
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16x2, WRITE_4PIXELS16_FLIPPEDx2, 8);
 }
 
-IRAM_ATTR void DrawTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void DrawTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -580,7 +587,7 @@ IRAM_ATTR void DrawTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t StartLine,
    RENDER_TILE(WRITE_4PIXELS16x2x2, WRITE_4PIXELS16_FLIPPEDx2x2, 8);
 }
 
-IRAM_ATTR void DrawClippedTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -591,7 +598,7 @@ IRAM_ATTR void DrawClippedTile16x2x2(uint32_t Tile, int32_t Offset, uint32_t Sta
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16x2x2, WRITE_4PIXELS16_FLIPPEDx2x2, 8);
 }
 
-IRAM_ATTR void DrawLargePixel16(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t pixel;
    uint16_t *sp;
@@ -603,7 +610,7 @@ IRAM_ATTR void DrawLargePixel16(uint32_t Tile, int32_t Offset, uint32_t StartPix
    RENDER_TILE_LARGE(ScreenColors [pixel], PLOT_PIXEL);
 }
 
-IRAM_ATTR void DrawLargePixel16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t pixel;
    uint16_t *sp;
@@ -615,7 +622,7 @@ IRAM_ATTR void DrawLargePixel16HalfWidth(uint32_t Tile, int32_t Offset, uint32_t
    RENDER_TILE_LARGE_HALFWIDTH(ScreenColors [pixel], PLOT_PIXEL);
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_ADD(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+static void __not_in_flash_func(WRITE_4PIXELS16_ADD)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -643,7 +650,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_ADD(int32_t Offset, uint8_t* Pixels, uint1
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADD(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+static void __not_in_flash_func(WRITE_4PIXELS16_FLIPPED_ADD)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -671,7 +678,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADD(int32_t Offset, uint8_t* Pixel
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_ADD1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+static void __not_in_flash_func(WRITE_4PIXELS16_ADD1_2)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -699,7 +706,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_ADD1_2(int32_t Offset, uint8_t* Pixels, ui
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADD1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+static void __not_in_flash_func(WRITE_4PIXELS16_FLIPPED_ADD1_2)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -727,7 +734,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADD1_2(int32_t Offset, uint8_t* Pi
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_SUB(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void __not_in_flash_func(WRITE_4PIXELS16_SUB)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -755,7 +762,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_SUB(int32_t Offset, uint8_t* Pixels, uint1
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUB(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void __not_in_flash_func(WRITE_4PIXELS16_FLIPPED_SUB)(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -783,7 +790,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUB(int32_t Offset, uint8_t* Pixel
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_SUB1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_SUB1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -811,7 +818,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_SUB1_2(int32_t Offset, uint8_t* Pixels, ui
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUB1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+static void WRITE_4PIXELS16_FLIPPED_SUB1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -840,7 +847,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUB1_2(int32_t Offset, uint8_t* Pi
 }
 
 
-IRAM_ATTR void DrawTile16Add(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawTile16Add)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    uint8_t Pixel;
@@ -961,7 +968,7 @@ IRAM_ATTR void DrawTile16Add(uint32_t Tile, int32_t Offset, uint32_t StartLine, 
    }
 }
 
-IRAM_ATTR void DrawClippedTile16Add(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawClippedTile16Add)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -972,7 +979,7 @@ IRAM_ATTR void DrawClippedTile16Add(uint32_t Tile, int32_t Offset, uint32_t Star
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_ADD, WRITE_4PIXELS16_FLIPPED_ADD, 4);
 }
 
-IRAM_ATTR void DrawTile16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawTile16Add1_2)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -980,7 +987,7 @@ IRAM_ATTR void DrawTile16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartLin
    RENDER_TILE(WRITE_4PIXELS16_ADD1_2, WRITE_4PIXELS16_FLIPPED_ADD1_2, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawClippedTile16Add1_2)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -991,7 +998,7 @@ IRAM_ATTR void DrawClippedTile16Add1_2(uint32_t Tile, int32_t Offset, uint32_t S
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_ADD1_2, WRITE_4PIXELS16_FLIPPED_ADD1_2, 4);
 }
 
-void DrawTile16Sub(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawTile16Sub)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -999,7 +1006,7 @@ void DrawTile16Sub(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t L
    RENDER_TILE(WRITE_4PIXELS16_SUB, WRITE_4PIXELS16_FLIPPED_SUB, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16Sub(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width,  uint32_t StartLine, uint32_t LineCount)
+void __not_in_flash_func(DrawClippedTile16Sub)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width,  uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1010,7 +1017,7 @@ IRAM_ATTR void DrawClippedTile16Sub(uint32_t Tile, int32_t Offset, uint32_t Star
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_SUB, WRITE_4PIXELS16_FLIPPED_SUB, 4);
 }
 
-IRAM_ATTR void DrawTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void DrawTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1018,7 +1025,7 @@ IRAM_ATTR void DrawTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartLin
    RENDER_TILE(WRITE_4PIXELS16_SUB1_2, WRITE_4PIXELS16_FLIPPED_SUB1_2, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1029,7 +1036,7 @@ IRAM_ATTR void DrawClippedTile16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t S
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_SUB1_2, WRITE_4PIXELS16_FLIPPED_SUB1_2, 4);
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_ADDF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_ADDF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -1049,7 +1056,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_ADDF1_2(int32_t Offset, uint8_t* Pixels, u
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADDF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_FLIPPED_ADDF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -1069,7 +1076,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_ADDF1_2(int32_t Offset, uint8_t* P
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_SUBF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_SUBF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -1089,7 +1096,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_SUBF1_2(int32_t Offset, uint8_t* Pixels, u
    }
 }
 
-IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUBF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
+void WRITE_4PIXELS16_FLIPPED_SUBF1_2(int32_t Offset, uint8_t* Pixels, uint16_t* ScreenColors)
 {
    uint8_t  Pixel, N;
    uint16_t* Screen = (uint16_t*) GFX.S + Offset;
@@ -1109,7 +1116,7 @@ IRAM_ATTR static void WRITE_4PIXELS16_FLIPPED_SUBF1_2(int32_t Offset, uint8_t* P
    }
 }
 
-IRAM_ATTR void DrawTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void DrawTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1117,7 +1124,7 @@ IRAM_ATTR void DrawTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint32_t Sta
    RENDER_TILE(WRITE_4PIXELS16_ADDF1_2, WRITE_4PIXELS16_FLIPPED_ADDF1_2, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width,  uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width,  uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1128,7 +1135,7 @@ IRAM_ATTR void DrawClippedTile16FixedAdd1_2(uint32_t Tile, int32_t Offset, uint3
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_ADDF1_2, WRITE_4PIXELS16_FLIPPED_ADDF1_2, 4);
 }
 
-IRAM_ATTR void DrawTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+void DrawTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1136,7 +1143,7 @@ IRAM_ATTR void DrawTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint32_t Sta
    RENDER_TILE(WRITE_4PIXELS16_SUBF1_2, WRITE_4PIXELS16_FLIPPED_SUBF1_2, 4);
 }
 
-IRAM_ATTR void DrawClippedTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+void DrawClippedTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
    uint8_t* bp;
    TILE_PREAMBLE_VARS();
@@ -1147,7 +1154,7 @@ IRAM_ATTR void DrawClippedTile16FixedSub1_2(uint32_t Tile, int32_t Offset, uint3
    RENDER_CLIPPED_TILE_CODE(WRITE_4PIXELS16_SUBF1_2, WRITE_4PIXELS16_FLIPPED_SUBF1_2, 4);
 }
 
-IRAM_ATTR void DrawLargePixel16Add(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16Add(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t* sp = (uint16_t*) GFX.S + Offset;
    uint8_t*  Depth = GFX.ZBuffer + Offset;
@@ -1163,7 +1170,7 @@ IRAM_ATTR void DrawLargePixel16Add(uint32_t Tile, int32_t Offset, uint32_t Start
    RENDER_TILE_LARGE(ScreenColors [pixel], LARGE_ADD_PIXEL);
 }
 
-IRAM_ATTR void DrawLargePixel16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t* sp = (uint16_t*) GFX.S + Offset;
    uint8_t*  Depth = GFX.ZBuffer + Offset;
@@ -1179,7 +1186,7 @@ IRAM_ATTR void DrawLargePixel16Add1_2(uint32_t Tile, int32_t Offset, uint32_t St
    RENDER_TILE_LARGE(ScreenColors [pixel], LARGE_ADD_PIXEL1_2);
 }
 
-IRAM_ATTR void DrawLargePixel16Sub(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16Sub(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t* sp = (uint16_t*) GFX.S + Offset;
    uint8_t*  Depth = GFX.ZBuffer + Offset;
@@ -1195,7 +1202,7 @@ IRAM_ATTR void DrawLargePixel16Sub(uint32_t Tile, int32_t Offset, uint32_t Start
    RENDER_TILE_LARGE(ScreenColors [pixel], LARGE_SUB_PIXEL);
 }
 
-IRAM_ATTR void DrawLargePixel16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
+void DrawLargePixel16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount)
 {
    uint16_t* sp = (uint16_t*) GFX.S + Offset;
    uint8_t*  Depth = GFX.ZBuffer + Offset;

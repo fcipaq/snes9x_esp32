@@ -67,7 +67,7 @@ static INLINE void ADC8(void)
    SetZN8(ICPU.Registers.AL);
 }
 
-static INLINE void ADC16(void)
+static INLINE void __not_in_flash_func(ADC16)(void)
 {
    uint16_t Work16 = S9xGetWord(OpAddress);
    if (CheckDecimal())
@@ -562,7 +562,7 @@ static INLINE void ROR8(void)
    SetZN8((uint8_t) Work16);
 }
 
-static INLINE void SBC16(void)
+static INLINE void __not_in_flash_func(SBC16)(void)
 {
    uint16_t Work16 = S9xGetWord(OpAddress);
    if (CheckDecimal())

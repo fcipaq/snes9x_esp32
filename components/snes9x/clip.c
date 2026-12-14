@@ -5,6 +5,7 @@
 #include "snes9x.h"
 #include "memmap.h"
 #include "ppu.h"
+#include "gfx.h"
 
 typedef struct
 {
@@ -36,7 +37,7 @@ static int32_t BandCompare(const void* d1, const void* d2)
    return ((Band*) d1)->Left  - ((Band*) d2)->Left;
 }
 
-void ComputeClipWindows()
+static void ComputeClipWindowsRaw(void)
 {
    ClipData* pClip = &IPPU.Clip [0];
    int32_t c, w, i;
@@ -630,4 +631,46 @@ Clip_ok:;
          } /* if (w == 5 || pClip->Count [5] ... */
       } /* for (w... */
    } /* for (c... */
+}
+
+/* Pico Held 2: only columns SNES_VIS_LEFT..SNES_VIS_RIGHT-1 exist in the frame
+ * buffer. Limit the clip windows of the backgrounds and sprites (0..4) to that
+ * range; "no window" (Count == 0) becomes one window covering the visible part.
+ * The colour window (5) is left alone: S9xUpdateScreen clamps it where it is used,
+ * because Count [5] == 0 has a meaning of its own there. */
+void ComputeClipWindows(void)
+{
+   int32_t c, w;
+   uint32_t i;
+
+   ComputeClipWindowsRaw();
+
+   for (c = 0; c < 2; c++)
+   {
+      ClipData* pClip = &IPPU.Clip [c];
+      for (w = 0; w < 5; w++)
+      {
+         if (pClip->Count [w] == 0)
+         {
+            pClip->Count [w] = 1;
+            pClip->Left [0][w] = SNES_VIS_LEFT;
+            pClip->Right [0][w] = SNES_VIS_RIGHT;
+            continue;
+         }
+         for (i = 0; i < pClip->Count [w]; i++)
+         {
+            if (pClip->Right [i][w] <= pClip->Left [i][w])
+               continue; /* empty band, keep as is */
+            if (pClip->Left [i][w] < SNES_VIS_LEFT)
+               pClip->Left [i][w] = SNES_VIS_LEFT;
+            if (pClip->Right [i][w] > SNES_VIS_RIGHT)
+               pClip->Right [i][w] = SNES_VIS_RIGHT;
+            if (pClip->Right [i][w] <= pClip->Left [i][w])
+            {
+               pClip->Left [i][w] = 1; /* now empty */
+               pClip->Right [i][w] = 0;
+            }
+         }
+      }
+   }
 }

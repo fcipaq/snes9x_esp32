@@ -3,6 +3,17 @@
 #ifndef _TILE_H_
 #define _TILE_H_
 
+/* "tile cached" flags are shared by both render cores (render_core1.h): the
+ * converted tile is published with a release store. Readers use a plain load on
+ * the Cortex-M33 and the ESP32-P4 (in-order, shared data cache) - an acquire load
+ * would cost a barrier per tile - and an acquire load elsewhere (host tests, thread sanitizer). */
+#define TILE_FLAG_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#if defined(__arm__) || defined(ESP_PLATFORM)
+#define TILE_FLAG_LOAD(p)     (*(volatile uint8_t*) (p))
+#else
+#define TILE_FLAG_LOAD(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+
 #define TILE_PREAMBLE_VARS() \
     uint32_t l; \
     uint16_t *ScreenColors; \
@@ -13,45 +24,46 @@
 #ifdef DISABLE_TILE_CACHE
 #define TILE_PREAMBLE_CODE() \
 /* fcipaq, disable tile buffering to save memory */\
-    TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift); \
+    TileAddr = TBG.TileAddress + ((Tile & 0x3ff) << TBG.TileShift); \
     if ((Tile & 0x1ff) >= 256) \
-       TileAddr += BG.NameSelect; \
+       TileAddr += TBG.NameSelect; \
     TileAddr &= 0xffff; \
-    TileNumber = (TileAddr >> BG.TileShift); \
-    pCache = BG.Buffer; \
-    BG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
-    if (BG.Buffered [TileNumber] == BLANK_TILE) \
+    TileNumber = (TileAddr >> TBG.TileShift); \
+    pCache = TBG.Buffer; \
+    TBG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
+    if (TBG.Buffered [TileNumber] == BLANK_TILE) \
        return; \
-    if (BG.DirectColourMode) \
+    if (TBG.DirectColourMode) \
     { \
        if (IPPU.DirectColourMapsNeedRebuild) \
           S9xBuildDirectColourMaps (); \
-       ScreenColors = DirectColourMaps [(Tile >> 10) & BG.PaletteMask]; \
+       ScreenColors = DirectColourMaps [(Tile >> 10) & TBG.PaletteMask]; \
     } \
     else \
-       ScreenColors = &IPPU.ScreenColors [(((Tile >> 10) & BG.PaletteMask) << BG.PaletteShift) + BG.StartPalette]
+       ScreenColors = &TBG.ScreenColors [(((Tile >> 10) & TBG.PaletteMask) << TBG.PaletteShift) + TBG.StartPalette]
 #else
 #define TILE_PREAMBLE_CODE() \
-    TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift); \
+    TileAddr = TBG.TileAddress + ((Tile & 0x3ff) << TBG.TileShift); \
     if ((Tile & 0x1ff) >= 256) \
-       TileAddr += BG.NameSelect; \
+       TileAddr += TBG.NameSelect; \
     TileAddr &= 0xffff; \
-    pCache = &BG.Buffer[(TileNumber = (TileAddr >> BG.TileShift)) << 6]; \
-    if (BG.Buffered [TileNumber] != (0x10|BG.Depth)) \
+    pCache = &TBG.Buffer[(TileNumber = (TileAddr >> TBG.TileShift)) << 6]; \
+    if (TILE_FLAG_LOAD(&TBG.Buffered [TileNumber]) == 0) /* blank tiles stay cached, too */ \
     { \
-      BG.Buffered[TileAddr >> 4] = BG.Buffered[TileAddr >> 5] = BG.Buffered[TileAddr >> 6] = false; \
-      BG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
+      /* per depth cache (ppu.h): no other slots to invalidate. The release store \
+       * makes the converted tile visible before its flag, for the other render core. */ \
+      TILE_FLAG_STORE(&TBG.Buffered[TileNumber], ConvertTile (pCache, TileAddr)); \
     } \
-    if (BG.Buffered [TileNumber] == BLANK_TILE) \
+    if (TILE_FLAG_LOAD(&TBG.Buffered [TileNumber]) == BLANK_TILE) \
        return; \
-    if (BG.DirectColourMode) \
+    if (TBG.DirectColourMode) \
     { \
        if (IPPU.DirectColourMapsNeedRebuild) \
           S9xBuildDirectColourMaps (); \
-       ScreenColors = DirectColourMaps [(Tile >> 10) & BG.PaletteMask]; \
+       ScreenColors = DirectColourMaps [(Tile >> 10) & TBG.PaletteMask]; \
     } \
     else \
-       ScreenColors = &IPPU.ScreenColors [(((Tile >> 10) & BG.PaletteMask) << BG.PaletteShift) + BG.StartPalette]
+       ScreenColors = &TBG.ScreenColors [(((Tile >> 10) & TBG.PaletteMask) << TBG.PaletteShift) + TBG.StartPalette]
 #endif
 
 #define RENDER_TILE(NORMAL, FLIPPED, N) \
@@ -238,9 +250,9 @@
              int32_t z; \
              for (z = Pixels - 2; z >= 0; z -= 2) \
              { \
-                if (GFX.Z1 > Depth [z]) \
+                if (GFX.Z1 > Depth [z >> 1]) \
                 { \
-                   sp [z >> 1] = FUNCTION(sp + z, pixel); \
+                   sp [z >> 1] = FUNCTION(sp + (z >> 1), pixel); \
                    Depth [z >> 1] = GFX.Z2; \
                 } \
              } \
@@ -259,9 +271,9 @@
              int32_t z; \
              for (z = Pixels - 2; z >= 0; z -= 2) \
              { \
-                if (GFX.Z1 > Depth [z]) \
+                if (GFX.Z1 > Depth [z >> 1]) \
                 { \
-                   sp [z >> 1] = FUNCTION(sp + z, pixel); \
+                   sp [z >> 1] = FUNCTION(sp + (z >> 1), pixel); \
                    Depth [z >> 1] = GFX.Z2; \
                 } \
              } \

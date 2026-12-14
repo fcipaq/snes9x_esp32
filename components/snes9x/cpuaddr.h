@@ -140,7 +140,7 @@ static INLINE void Direct(bool read)
 #endif
 }
 
-static INLINE void DirectIndirectIndexed(bool read)
+static INLINE void __not_in_flash_func(DirectIndirectIndexed)(bool read)
 {
    OpenBus = *CPU.PC;
    OpAddress = (*CPU.PC++ + ICPU.Registers.D.W) & 0xffff;
@@ -153,7 +153,7 @@ static INLINE void DirectIndirectIndexed(bool read)
    OpAddress += ICPU.ShiftedDB + ICPU.Registers.Y.W;
 }
 
-static INLINE void DirectIndirectIndexedLong(bool read)
+static INLINE void __not_in_flash_func(DirectIndirectIndexedLong)(bool read)
 {
    OpenBus = *CPU.PC;
    OpAddress = (*CPU.PC++ + ICPU.Registers.D.W) & 0xffff;

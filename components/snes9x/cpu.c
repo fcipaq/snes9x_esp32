@@ -77,6 +77,7 @@ void S9xReset()
    CommonS9xReset();
    S9xResetPPU();
    memset(Memory.RAM, 0x55, RAM_SIZE);
+   memset(S9xLowRAM, 0x55, LOWRAM_SIZE);
 }
 
 void S9xSoftReset()

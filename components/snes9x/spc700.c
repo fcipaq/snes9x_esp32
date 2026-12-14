@@ -3,6 +3,7 @@
 #ifndef USE_BLARGG_APU
 #pragma GCC optimize("O3")
 
+#include "platform.h"
 #include "snes9x.h"
 #include "spc700.h"
 #include "memmap.h"
@@ -298,7 +299,7 @@ void ApuF1(void)
    TCALL(15);
 }
 
-void Apu3F(void) /* CALL absolute */
+void __not_in_flash_func(Apu3F)(void) /* CALL absolute */
 {
    Absolute();
    /* 0xB6f for Star Fox 2 */
@@ -907,7 +908,7 @@ void ApuFF(void)
    Settings.APUEnabled = false; /* re-enabled on next APU reset */
 }
 
-void Apu10(void)
+void __not_in_flash_func(Apu10)(void)
 {
    DECLARE_VARIABLES();
    /* BPL */
@@ -952,7 +953,7 @@ void Apu90(void)
       IAPU.PC += 2;
 }
 
-void ApuB0(void)
+void __not_in_flash_func(ApuB0)(void)
 {
    DECLARE_VARIABLES();
    /* BCS */
@@ -967,7 +968,7 @@ void ApuB0(void)
       IAPU.PC += 2;
 }
 
-void ApuD0(void)
+void __not_in_flash_func(ApuD0)(void)
 {
    DECLARE_VARIABLES();
    /* BNE */
@@ -982,7 +983,7 @@ void ApuD0(void)
       IAPU.PC += 2;
 }
 
-void ApuF0(void)
+void __not_in_flash_func(ApuF0)(void)
 {
    DECLARE_VARIABLES();
    /* BEQ */
@@ -1519,7 +1520,7 @@ void Apu3C(void)
    IAPU.PC++;
 }
 
-void Apu2E(void)
+void __not_in_flash_func(Apu2E)(void)
 {
    DECLARE_VARIABLES();
    /* CBNE dp,rel */
@@ -1616,7 +1617,7 @@ void ApuAC(void)
    IAPU.PC += 3;
 }
 
-void ApuBB(void)
+void __not_in_flash_func(ApuBB)(void)
 {
    DECLARE_VARIABLES();
    /* INC dp+X */
@@ -1962,7 +1963,7 @@ void ApuFE(void)
       IAPU.PC += 2;
 }
 
-void Apu6F(void)
+void __not_in_flash_func(Apu6F)(void)
 {
    DECLARE_VARIABLES();
    /* RET */
@@ -2108,7 +2109,7 @@ void Apu8D(void)
    IAPU.PC += 2;
 }
 
-void Apu8F(void)
+void __not_in_flash_func(Apu8F)(void)
 {
    DECLARE_VARIABLES();
    /* MOV dp,#00 */
@@ -2164,7 +2165,7 @@ void Apu9F(void)
    IAPU.PC++;
 }
 
-void ApuA4(void)
+void __not_in_flash_func(ApuA4)(void)
 {
    DECLARE_VARIABLES();
    /* SBC A, dp */
@@ -2202,7 +2203,7 @@ void ApuA7(void)
    IAPU.PC += 2;
 }
 
-void ApuA8(void)
+void __not_in_flash_func(ApuA8)(void)
 {
    DECLARE_VARIABLES();
    /* SBC A,#00 */
@@ -2261,7 +2262,7 @@ void ApuB7(void)
    IAPU.PC += 2;
 }
 
-void ApuB8(void)
+void __not_in_flash_func(ApuB8)(void)
 {
    DECLARE_VARIABLES();
    /* SBC dp,#00 */
@@ -2335,7 +2336,7 @@ void ApuA0(void)
    IAPU.PC++;
 }
 
-void ApuC4(void)
+void __not_in_flash_func(ApuC4)(void)
 {
    DECLARE_VARIABLES();
    /* MOV dp,A */
@@ -2413,7 +2414,7 @@ void ApuCF(void)
    IAPU.PC++;
 }
 
-void ApuD4(void)
+void __not_in_flash_func(ApuD4)(void)
 {
    DECLARE_VARIABLES();
    /* MOV dp+X, A */
@@ -2491,7 +2492,7 @@ void ApuDF(void)
    IAPU.PC++;
 }
 
-void ApuE4(void)
+void __not_in_flash_func(ApuE4)(void)
 {
    DECLARE_VARIABLES();
    /* MOV A, dp */
@@ -2567,7 +2568,7 @@ void ApuEC(void)
    IAPU.PC += 3;
 }
 
-void ApuF4(void)
+void __not_in_flash_func(ApuF4)(void)
 {
    DECLARE_VARIABLES();
    /* MOV A, dp+X */
@@ -2576,7 +2577,7 @@ void ApuF4(void)
    IAPU.PC += 2;
 }
 
-void ApuF5(void)
+void __not_in_flash_func(ApuF5)(void)
 {
    DECLARE_VARIABLES();
    /* MOV A, abs+X */

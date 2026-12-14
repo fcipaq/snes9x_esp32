@@ -33,12 +33,17 @@ typedef struct {
   bool show_fps;
   bool manual_framedrop;
   bool copy_rom_to_flash;
-  bool psram_subscreen;
+  int subscreen_mode;   // SUBSCREEN_* in snes9x/gfx.h
   bool vsync;
   int region;
 } emulator_state_t;
 
+#define EMUMGR_ROM_DIRECTORY "roms/snes/"
+
 void emumgr_menu(gbuffer_t fb);
+int emumgr_start_rom(char* filename, gbuffer_t fb);   // load a ROM from SD and reset; 0 = success
+int save_state_handler(char* filename);
+int load_state_handler(char* filename);
 void em_lcd_refresh();
 void draw_battery(int x, int y, int percent, gbuffer_t fb_back);
 

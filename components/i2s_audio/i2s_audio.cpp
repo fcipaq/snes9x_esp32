@@ -128,7 +128,7 @@ void i2s_audio::start(int pin_bck, int pin_ws, int pin_dout, int sample_rate,int
         "i2s Writer Task", /* Name of the task */
         2048,          /* Stack size in words */
         this,          /* Task input parameter */
-        1,             /* Priority of the task */
+        6,             /* Priority of the task (above audio_loop and the helper task in main.cpp) */
         NULL,          /* Task handle. */
         0);            /* Core where the task should run */
 

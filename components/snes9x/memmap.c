@@ -7,6 +7,7 @@
 #endif
 #include <ctype.h>
 
+#include "platform.h"
 #include "snes9x.h"
 #include "memmap.h"
 #include "cpuexec.h"
@@ -19,8 +20,6 @@
 #ifdef __W32_HEAP
 #include <malloc.h>
 #endif
-
-#include "esp_heap_caps.h"
 
 #ifdef _MSC_VER
 /* Necessary to build on MSVC */
@@ -57,7 +56,7 @@ void S9xDeinterleaveType1(int32_t TotalFileSize, uint8_t* base)
    }
 
    /* DS2 DMA notes: base may or may not be 32-byte aligned */
-   tmp = (uint8_t*) heap_caps_malloc(0x8000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+   tmp = (uint8_t*) sfe_mem_malloc(0x8000);
 
    if (tmp)
    {
@@ -85,7 +84,7 @@ void S9xDeinterleaveType1(int32_t TotalFileSize, uint8_t* base)
             }
          }
       }
-      free(tmp);
+      sfe_mem_free(tmp);
    }
 }
 
@@ -99,7 +98,7 @@ void S9xDeinterleaveGD24(int32_t TotalFileSize, uint8_t* base)
       return;
 
    /* DS2 DMA notes: base may or may not be 32-byte aligned */
-   tmp = (uint8_t*) heap_caps_malloc(0x80000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+   tmp = (uint8_t*) sfe_mem_malloc(0x80000);
 
    if (tmp)
    {
@@ -111,7 +110,7 @@ void S9xDeinterleaveGD24(int32_t TotalFileSize, uint8_t* base)
       memcpy(&base[0x200000], &base[0x280000], 0x80000);
       /* memmove converted: Different mallocs [Neb] */
       memcpy(&base[0x280000], tmp, 0x80000);
-      free(tmp);
+      sfe_mem_free(tmp);
 
       S9xDeinterleaveType1(TotalFileSize, base);
    }
@@ -222,7 +221,7 @@ static char* Safe(const char* s)
    {
       if (safe)
       {
-         free(safe);
+         sfe_mem_free(safe);
          safe = NULL;
       }
       return NULL;
@@ -233,8 +232,8 @@ static char* Safe(const char* s)
    if (!safe || len + 1 > safe_len)
    {
       if (safe)
-         free(safe);
-      safe = (char*) heap_caps_malloc(safe_len = len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+         sfe_mem_free(safe);
+      safe = (char*) sfe_mem_malloc(safe_len = len + 1);
    }
 
    for (i = 0; i < len; i++)
@@ -253,7 +252,7 @@ static char* Safe(const char* s)
 /* This function allocates and zeroes all the memory needed by the emulator                   */
 /**********************************************************************************************/
 
-uint8_t TileCached[MAX_2BIT_TILES];
+uint8_t TileCached[TILE_CACHE_SLOTS];
 #ifdef DISABLE_TILE_CACHE
 uint8_t TileCache[MAX_2BIT_TILES];
 #endif
@@ -261,21 +260,18 @@ uint8_t TileCache[MAX_2BIT_TILES];
 bool S9xInitMemory(void)
 {
 
-   Memory.RAM   = (uint8_t*) heap_caps_malloc(RAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  //128 KB
-   Memory.SRAM  = (uint8_t*) heap_caps_malloc(SRAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  // 128 KB
-   Memory.VRAM  = (uint8_t*) heap_caps_malloc(VRAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  // 64 KB
-   Memory.FillRAM = (uint8_t*) heap_caps_malloc(0x8000, MALLOC_CAP_INTERNAL);  // 32 KB
-
+   Memory.RAM   = (uint8_t*) sfe_mem_malloc(RAM_SIZE);   //128kB
+   Memory.SRAM  = (uint8_t*) sfe_mem_malloc(SRAM_SIZE);  // 128kB
+   Memory.VRAM  = (uint8_t*) sfe_mem_malloc(VRAM_SIZE);  // 64kB
+   Memory.FillRAM = (uint8_t*) sfe_mem_malloc(FILLRAM_SIZE);  // 32kB
 #ifdef DISABLE_TILE_CACHE
    IPPU.TileCache = (uint8_t*) TileCache;// 4kB
 #else
-   IPPU.TileCache = (uint8_t*) heap_caps_malloc(MAX_2BIT_TILES * 128, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  // 512kB
+   IPPU.TileCache = (uint8_t*) sfe_mem_malloc(MAX_2BIT_TILES * 128);  // 512kB
 #endif
-
-   IPPU.TileCached = (uint8_t*) heap_caps_malloc(MAX_2BIT_TILES, MALLOC_CAP_INTERNAL);  // 4KB
-   bytes0x2000 = (uint8_t *) heap_caps_malloc(0x2000, MALLOC_CAP_INTERNAL);  // 8 KB
-
-   Memory.PSRAM   = (uint8_t*) heap_caps_malloc(MAX_ROM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   // 5MB  // This is where the ROM goes if loaded to PSRAM
+   IPPU.TileCached = (uint8_t*) TileCached;  // 7 kB (per colour depth, see TILE_CACHE_BASE)
+   bytes0x2000 = (uint8_t*) sfe_mem_malloc(0x2000);  // 8 kB
+   Memory.PSRAM   = (uint8_t*) sfe_mem_malloc(MAX_ROM_SIZE);   // 5MB  // This is where the ROM goes if loaded to PSRAM
 
    if (!Memory.RAM || !Memory.VRAM || !Memory.SRAM || !Memory.FillRAM || !Memory.PSRAM
       || !IPPU.TileCache || !IPPU.TileCached || !bytes0x2000 )
@@ -295,41 +291,41 @@ void S9xDeinitMemory(void)
    int t;
    if (Memory.RAM)
    {
-      free(Memory.RAM);
+      sfe_mem_free(Memory.RAM);
       Memory.RAM = NULL;
    }
    if (Memory.SRAM)
    {
-      free(Memory.SRAM);
+      sfe_mem_free(Memory.SRAM);
       Memory.SRAM = NULL;
    }
    if (Memory.VRAM)
    {
-      free(Memory.VRAM);
+      sfe_mem_free(Memory.VRAM);
       Memory.VRAM = NULL;
    }
    if (Memory.ROM)
    {
-      free(Memory.ROM);
+      sfe_mem_free(Memory.ROM);
       Memory.ROM = NULL;
    }
    if (Memory.FillRAM)
    {
-      free(Memory.FillRAM);
+      sfe_mem_free(Memory.FillRAM);
       Memory.FillRAM = NULL;
    }
 
 #ifndef DISABLE_TILE_CACHE
    if (IPPU.TileCache)
    {
-      free(IPPU.TileCache);
+      sfe_mem_free(IPPU.TileCache);
       IPPU.TileCache = NULL;
    }
 #endif
 
    if (bytes0x2000)
    {
-      free(bytes0x2000);
+      sfe_mem_free(bytes0x2000);
       bytes0x2000 = NULL;
    }
 
@@ -726,7 +722,7 @@ void S9xDeinterleaveType2(bool reset)
          blocks [i] = (i & ~0xF) | ((i & 3) << 2) | ((i & 12) >> 2);
       }
 
-      tmp = (uint8_t*) heap_caps_malloc(0x10000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      tmp = (uint8_t*) sfe_mem_malloc(0x10000);
 
       if (tmp)
       {
@@ -766,7 +762,7 @@ void S9xDeinterleaveType2(bool reset)
                }
             }
          }
-         free(tmp);
+         sfe_mem_free(tmp);
          tmp = NULL;
       }
    }
@@ -1099,6 +1095,7 @@ void InitROM(bool Interleaved)
    Settings.Shutdown = true;
    ResetSpeedMap();
    ApplyROMFixes();
+   S9xMapLowRAM();
    printf(Memory.ROMName, "%s", Safe(Memory.ROMName));
    printf(Memory.ROMId, "%s", Safe(Memory.ROMId));
    printf(Memory.CompanyId, "%s", Safe(Memory.CompanyId));
@@ -1167,6 +1164,28 @@ void map_index(uint32_t bank_s, uint32_t bank_e, uint32_t addr_s, uint32_t addr_
 
 void WriteProtectROM(void)
 {
+}
+
+uint8_t S9xLowRAM [LOWRAM_SIZE] __attribute__((aligned(4)));
+
+void S9xMapLowRAM(void)
+{
+   int32_t b;
+   /* every 4 kB block that maps the start of WRAM (Map[b] == Memory.RAM indexes WRAM with
+    * Address & 0xffff); blocks 0 and 1 of a bank cover $0000-$1FFF */
+   for (b = 0; b < MEMMAP_NUM_BLOCKS; b++)
+      if (Memory.Map [b] == Memory.RAM && (b & 0xf) < (LOWRAM_SIZE >> MEMMAP_SHIFT))
+         Memory.Map [b] = S9xLowRAM;
+}
+
+void S9xLowRAMSyncToRAM(void)
+{
+   memcpy(Memory.RAM, S9xLowRAM, LOWRAM_SIZE);
+}
+
+void S9xLowRAMSyncFromRAM(void)
+{
+   memcpy(S9xLowRAM, Memory.RAM, LOWRAM_SIZE);
 }
 
 void MapRAM(void)

@@ -49,6 +49,8 @@ extern "C" {
 }
 
 #include "timing.h"
+#include "uart_ctrl.h"
+#include "prof.h"
 
 #include "hwcfg.h"
 #include "picoengine.h"
@@ -64,6 +66,8 @@ extern "C" {
 #include "snes9x/srtc.h"
 #include "snes9x/save.h"
 #include "snes9x/gfx.h"
+#include "snes9x/apu_core1.h"
+#include "snes9x/render_core1.h"
 }
 
 //#include <fonts/fontfiles/f13x16.h>
@@ -92,7 +96,6 @@ uint16_t *framebuffer[2];
 
 typedef struct {
   // video
-  bool  buffer_tainted = false;
 
   // sound
   int16_t* audio_buf[2];
@@ -119,16 +122,20 @@ static bool reset_handler(bool hard) {
 }
 
 bool S9xInitDisplay(void) {
-  GFX.Pitch = SNES_WIDTH * 2;  // 16 bbp
-  GFX.ZPitch = SNES_WIDTH;
-  GFX.Screen = (uint8_t *) framebuffer[0];
+  // 240 pixels wide: only SNES columns 8..247 are visible on the LCD (SNES_VIS_* in gfx.h).
+  // The core points GFX.Screen etc. into these buffers itself.
+  GFX.Pitch = SNES_VIS_WIDTH * 2;  // 16 bbp
+  GFX.ZPitch = SNES_VIS_WIDTH;
 
-  // seems crazy but works for Super Mario World et. al. and saves 112 KB of RAM
-  emulator_control.SubScreen = (uint8_t*) heap_caps_malloc(GFX.Pitch * SNES_HEIGHT_EXTENDED, MALLOC_CAP_SPIRAM); // 112 KB
-  GFX.SubScreen = GFX.Screen;
-  GFX.ZBuffer = (uint8_t *) heap_caps_malloc(GFX.ZPitch * SNES_HEIGHT_EXTENDED, MALLOC_CAP_INTERNAL);   // 56 KB
-  GFX.SubZBuffer = (uint8_t *) heap_caps_malloc(GFX.ZPitch * SNES_HEIGHT_EXTENDED, MALLOC_CAP_SPIRAM);  // 56 KB
-  return GFX.Screen && GFX.SubScreen && GFX.ZBuffer && GFX.SubZBuffer;
+  // by default the sub screen shares the frame buffer, see SUBSCREEN_* in gfx.h
+  emulator_control.SubScreen = (uint8_t*) heap_caps_malloc(SNES_VIS_WIDTH * SNES_FB_HEIGHT * 2, MALLOC_CAP_SPIRAM);  // 112 KB
+  S9xZBufferMem = (uint8_t *) heap_caps_malloc(SNES_VIS_WIDTH * SNES_HEIGHT_EXTENDED, MALLOC_CAP_INTERNAL);     // 56 KB
+  S9xSubZBufferMem = (uint8_t *) heap_caps_malloc(SNES_VIS_WIDTH * SNES_HEIGHT_EXTENDED, MALLOC_CAP_INTERNAL);  // 56 KB
+  if (!emulator_control.SubScreen || !S9xZBufferMem || !S9xSubZBufferMem)
+    return false;
+
+  S9xSetFrameBuffers((uint8_t *) framebuffer[0], emulator_control.SubScreen);
+  return true;
 }
 
 void S9xDeinitDisplay(void) {
@@ -204,11 +211,13 @@ static bool screenshot_handler(const char *filename, int width, int height) {
 void emu_panic(char* str)
 {
   for (int i = 0; i < 10; i++) {
-    printf(str);
-    //sleep_ms(1000);
+    printf("%s\n", str);
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
   pwr_shutdown();
 
+  while (1)   // the devboard cannot switch itself off
+    vTaskDelay(portMAX_DELAY);
 }
 
 /* ------------------------- SETUP ------------------------------*/
@@ -268,14 +277,8 @@ void audio_init() {
 
 void gfx_init() {
   for (int i = 0; i < 2; i++) {
-    framebuffer[i] = (uint16_t *) heap_caps_calloc(1, SNES_WIDTH * SNES_HEIGHT_EXTENDED * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    framebuffer[i] = (uint16_t *) heap_caps_calloc(1, SNES_VIS_WIDTH * SNES_FB_HEIGHT * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     assert(framebuffer[i]);
- 
-    uint16_t* fb = framebuffer[i];
-
-    // clear buffer
-    for (int i = 0; i < SNES_WIDTH * SNES_HEIGHT_EXTENDED; i++)
-      fb[i] = 0;
   }
 
   if (!S9xInitDisplay())
@@ -288,20 +291,22 @@ void gfx_init() {
 void setup(void) {
   ESP_LOGI(TAG, "entering setup");
 
+  // Allocates the big buffers (345 kB in 4 blocks), no hardware access. Must come first:
+  // later there is enough internal RAM in total, but no block that is big enough.
+  gfx_init();
+
   pwr_init();
 
   audio_init();  // call before the rest
 
   timing_init();
 
-  gfx_init();
-
   ctrl_init();
 
   lcd_set_fb((uint16_t *)framebuffer[0]);
   lcd_config_t lcd_config = {
-    .buffer_width = SNES_WIDTH,
-    .buffer_height = SNES_HEIGHT_EXTENDED,
+    .buffer_width = SNES_VIS_WIDTH,
+    .buffer_height = SNES_FB_HEIGHT,
     .scale_factor = 3,
     .target_fps = TARGET_FPS,
     .prefer_vsync_over_fps = PREFER_VSYNC_OVER_FPS,
@@ -312,26 +317,133 @@ void setup(void) {
 
   init_hid();
 
+  uart_ctrl_init();  // devboard only (UART_CONTROL)
+
   snes_init();
 
 }
 
-void clear_screen_bufs(bool force) {
-  if (!emulator_control.buffer_tainted && !force)
-    return;
-
-  
-  for (int i = 0; i < SNES_WIDTH * 8; i++) {
-    framebuffer[0][i] = 0;
-    framebuffer[1][i] = 0;
-  }
-  for (int i = SNES_WIDTH * 224; i < SNES_WIDTH * SNES_HEIGHT_EXTENDED; i++) {
-    framebuffer[0][i] = 0;
-    framebuffer[1][i] = 0;
-  }
-
-  emulator_control.buffer_tainted = false;
+// the buffer that is not on the LCD is the next one to render into
+static void set_render_target() {
+  gbuffer_t fb_back;
+  em_get_backbuffer(&fb_back);
+  S9xSubScreenMode = emulator_state.subscreen_mode;
+  S9xSetFrameBuffers((uint8_t *) gbuf_get_dat_ptr(fb_back), emulator_control.SubScreen);
 }
+
+#if !defined(APU_ON_CORE1) || !defined(RENDER_ON_CORE1)
+#error "APU_ON_CORE1 / RENDER_ON_CORE1 must be defined (0 or 1) for the whole project, see CMakeLists.txt"
+#endif
+
+/* ------------------------- HELPER TASK (core 0) ------------------------------*/
+/* Emulates the SPC700 (snes9x/apu_core1.h) and renders a part of each batch of lines
+ * (snes9x/render_core1.h), in parallel with the emulation task on core 1. It polls, so
+ * it has the lowest priority of all tasks on core 0 (except idle). */
+static void helper_task(void *parameter) {
+  while (1) {
+#if APU_ON_CORE1
+    if (S9xAPUCore1PollPause())
+      continue;
+#endif
+#if RENDER_ON_CORE1
+    if (S9xRenderCore1Poll())
+      continue;
+#endif
+#if APU_ON_CORE1
+    S9xAPUCore1Run();
+#endif
+  }
+}
+
+// The helper must not touch the APU while the menu loads / saves states or resets
+static void pause_emulation() {
+#if APU_ON_CORE1
+  S9xAPUCore1Pause();
+#endif
+}
+
+static void resume_emulation() {
+#if APU_ON_CORE1
+  S9xAPUCore1Resume();
+#endif
+}
+
+#ifdef UART_CONTROL
+/* ------------------------- BENCHMARK (UART command) ------------------------------*/
+#include "esp_timer.h"
+#include "esp_rom_crc.h"
+
+/* Runs frames as fast as possible: every frame is rendered, no waiting for the LCD.
+ * Prints the time per frame and a checksum over the visible part of all pictures, so two
+ * builds can be compared for speed and for identical output (from the same save state).
+ * Queued :in inputs are applied. */
+void uart_ctrl_pause_emulation() { pause_emulation(); }
+void uart_ctrl_resume_emulation() { resume_emulation(); }
+
+static void bench(int frames, bool checksum) {
+  int64_t total = 0, worst = 0;
+  int slow = 0;
+  uint32_t crc = 0;
+
+  for (int i = 0; i < frames; i++) {
+    uart_ctrl_next_frame();
+    IPPU.RenderThisFrame = true;
+    set_render_target();
+    int64_t t = esp_timer_get_time();
+    S9xMainLoop();
+    xSemaphoreGive(emulator_control.make_sound);
+    t = esp_timer_get_time() - t;
+    total += t;
+    if (t > worst)
+      worst = t;
+    if (t > TARGET_FRAME_DURATION)
+      slow++;
+
+    if (checksum)
+      for (int y = 0; y < 224; y++)
+        crc = esp_rom_crc32_le(crc, GFX.Screen + y * GFX.Pitch + SNES_VIS_LEFT * 2, SNES_VIS_WIDTH * 2);
+
+    em_flip_now();
+  }
+  printf("#OK bench frames %d avg_us %d worst_us %d over_budget %d crc %08lx\n", frames,
+         (int) (total / frames), (int) worst, slow, (unsigned long) crc);
+}
+
+static int fps_shown, fps_dropped;
+
+bool uart_ctrl_app_command(const char* line) {
+  int n;
+  if (sscanf(line, "bench %d", &n) == 1) {
+    bench(n, false);
+  } else if (sscanf(line, "benchcrc %d", &n) == 1) {
+    bench(n, true);
+  } else if (!strcmp(line, "fps")) {
+    printf("#OK fps %d dropped %d\n", fps_shown, fps_dropped);
+  } else if (sscanf(line, "subscreen %d", &n) == 1) {
+    emulator_state.subscreen_mode = n;
+    printf("#OK\n");
+  } else if (!strncmp(line, "region ", 7)) {   // region auto|pal|ntsc, used by the next :rom
+    Settings.ForcePAL = !strcmp(line + 7, "pal");
+    Settings.ForceNTSC = !strcmp(line + 7, "ntsc");
+    printf("#OK\n");
+#if RENDER_ON_CORE1
+  } else if (!strcmp(line, "split")) {   // statistics since the last call
+    render_split_stats_t *st = &S9xRenderSplitStats;
+    printf("#OK split %lu single %lu taken_back %lu share %lu/256 min_us %lu\n", (unsigned long) st->batches,
+           (unsigned long) st->single, (unsigned long) st->taken_back, (unsigned long) st->share, (unsigned long) st->min_us);
+    st->batches = st->single = st->taken_back = 0;
+#endif
+  } else if (!strcmp(line, "prof start")) {
+    prof_start();
+    printf("#OK\n");
+  } else if (!strcmp(line, "prof stop")) {
+    prof_stop_and_dump();
+  } else {
+    return false;
+  }
+  return true;
+}
+#endif
 
 /* ------------------------- EMULATION ------------------------------*/
 void emulation_loop(void *parameter) {
@@ -349,7 +461,7 @@ void emulation_loop(void *parameter) {
   gbuffer_t fb_back;
   em_get_backbuffer(&fb_back);
   emumgr_menu(fb_back);
-  clear_screen_bufs(true);
+  resume_emulation();  // first start
 
 #ifdef ENABLE_FRAMEDROPPING
   int framedrop_occurred = 0;
@@ -358,17 +470,29 @@ void emulation_loop(void *parameter) {
 #endif
 
   while (1) {
+#ifdef UART_CONTROL
+    uint32_t input_timer = micros();
+#endif
     em_ctrl_button_state_update();
+#ifdef UART_CONTROL
+    if (micros() - input_timer > 10000) {
+      // a UART command (screenshot, benchmark, ...) ran: don't drop frames to catch up
+      IPPU.RenderThisFrame = true;
+      framedrop_balance = framedrop_occurred = frame_no = 0;
+      framedrop_timer = micros();
+      fps_timer = millis();
+    }
+#endif
 
 #ifndef DEVBOARD
     if (em_ctrl_is_pressed(BUTTON_SW)) {
 #else
-    if (em_ctrl_is_pressed(BUTTON_L) && em_ctrl_is_pressed(BUTTON_R)) {
+    if ((em_ctrl_is_pressed(BUTTON_L) && em_ctrl_is_pressed(BUTTON_R)) || em_ctrl_is_pressed(BUTTON_SW)) {
 #endif
       em_get_backbuffer(&fb_back);
+      pause_emulation();
       emumgr_menu(fb_back);
-      if (PPU.ScreenHeight != SNES_HEIGHT_EXTENDED)
-        clear_screen_bufs(true);
+      resume_emulation();
       IPPU.RenderThisFrame = false;
 #ifdef ENABLE_FRAMEDROPPING
       framedrop_balance = TARGET_FRAME_DURATION;
@@ -377,7 +501,10 @@ void emulation_loop(void *parameter) {
       frame_no = 0;
       fps_timer = millis();
     } 
-    
+
+    if (IPPU.RenderThisFrame)
+      set_render_target();
+
     S9xMainLoop();
 
     xSemaphoreGive(emulator_control.make_sound);
@@ -392,37 +519,13 @@ void emulation_loop(void *parameter) {
         int g = 511 - r;
         if (r > 255) r = 255;
         if (g > 255) g = 255;
-        font_write_string(15, 12, 0x0, debug_print, (font_t*) OSD_FONT, fb_back);
-        font_write_string(13, 10, rgb_col_888_565(r, g, 0), debug_print, (font_t*) OSD_FONT, fb_back);
+        font_write_string(6, 6, 0x0, debug_print, (font_t*) OSD_FONT, fb_back);
+        font_write_string(5, 5, rgb_col_888_565(r, g, 0), debug_print, (font_t*) OSD_FONT, fb_back);
       }
 
-      draw_battery(219, 10, pwr_get_bat_level(4), fb_back);
+      draw_battery(211, 5, pwr_get_bat_level(4), fb_back);
 
-      lcd_wait_vsync();
-
-      if (lcd_get_fb() == (void *)framebuffer[1]) {
-        if (PPU.ScreenHeight == SNES_HEIGHT_EXTENDED) {
-          GFX.Screen = (uint8_t *)framebuffer[1];
-          emulator_control.buffer_tainted = true;
-        } else {
-          clear_screen_bufs(false);
-          GFX.Screen = (uint8_t *) &framebuffer[1][SNES_WIDTH * 8];
-        }
-          
-        lcd_set_fb((uint16_t *)framebuffer[0]);
-      } else {
-        if (PPU.ScreenHeight == SNES_HEIGHT_EXTENDED) {
-          GFX.Screen = (uint8_t *)framebuffer[0];
-          emulator_control.buffer_tainted = true;
-        } else {
-          clear_screen_bufs(false);
-          GFX.Screen = (uint8_t *) &framebuffer[0][SNES_WIDTH * 8];
-        }
-
-        lcd_set_fb((uint16_t *)framebuffer[1]);
-      }
-
-      GFX.SubScreen = emulator_state.psram_subscreen ? emulator_control.SubScreen : GFX.Screen;
+      em_request_pageflip();  // waits for the LCD
       frame_no++;
     }
 
@@ -433,6 +536,10 @@ void emulation_loop(void *parameter) {
       ESP_LOGI(TAG, "fps: %d", fps);
       frame_no = 0;
       fps_timer = millis();
+#ifdef UART_CONTROL
+      fps_shown = fps;
+      fps_dropped = framedrop_occurred;
+#endif
 #ifdef ENABLE_FRAMEDROPPING
       if (framedrop_occurred) {
         ESP_LOGI(TAG, "Frame drop occurred: %d frame(s) dropped.", framedrop_occurred);
@@ -447,8 +554,10 @@ void emulation_loop(void *parameter) {
     framedrop_timer = micros();
 
     // Are we too slow
-    if (framedrop_balance > TARGET_FRAME_DURATION / 2) // fcipaq: TODO: what amount is best?
+    if (framedrop_balance > TARGET_FRAME_DURATION / 2) { // fcipaq: TODO: what amount is best?
       IPPU.RenderThisFrame = false;
+      framedrop_occurred++;
+    }
     
     if (framedrop_balance < 200)  // margin
       framedrop_balance = 0;
@@ -526,6 +635,18 @@ void app_main(void) {
     18,             /* Priority of the task */
     NULL,          /* Task handle. */
     1);            /* Core where the task should run */
+
+  // audio must not wait for the helper task, which never blocks
+  vTaskPrioritySet(NULL, 5);
+
+  xTaskCreatePinnedToCore(
+    helper_task,
+    "helper",
+    4096,
+    NULL,
+    1,
+    NULL,
+    0);
 
   audio_loop();
 }

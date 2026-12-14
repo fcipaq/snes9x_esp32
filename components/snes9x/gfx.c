@@ -7,10 +7,10 @@
 #include "cpuexec.h"
 #include "display.h"
 #include "gfx.h"
+#include "render_core1.h"
 #include "apu.h"
 
-#include "esp_attr.h"
-
+#include "platform.h"
 
 #define M7 19
 
@@ -81,10 +81,13 @@ static NormalTileRenderer  DrawHiResTilePtr;
 static ClippedTileRenderer DrawHiResClippedTilePtr;
 static LargePixelRenderer  DrawLargePixelPtr;
 
-extern SBG BG;
+extern SBG TBG;
 
-static SLineData LineData[240];
-static SLineMatrixData LineMatrixData [240];
+/* Per line scroll / Mode 7 data, written by RenderLine, read by both render cores */
+#ifndef RENDER_CORE1_COPY
+SLineData LineData[240];
+SLineMatrixData LineMatrixData [240];
+#endif
 
 static uint8_t  Mode7Depths [2];
 
@@ -159,6 +162,59 @@ void DrawLargePixel16Add(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uin
 void DrawLargePixel16Add1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount);
 void DrawLargePixel16Sub(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount);
 void DrawLargePixel16Sub1_2(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount);
+
+#ifndef RENDER_CORE1_COPY
+uint8_t* S9xFrameBuffer;
+uint8_t* S9xSubFrameBuffer;
+uint8_t* S9xZBufferMem;
+uint8_t* S9xSubZBufferMem;
+int S9xSubScreenMode = SUBSCREEN_SHARED;
+#endif
+
+/* the separate sub screen buffer, set up like GFX.Screen (NULL if there is none) */
+static uint8_t* SubScreenSeparate;
+
+/* Point GFX.Screen etc. into the 240 x 240 frame buffer for the coming frame:
+ * 8 pixels left of each row (so SNES x can be used directly) and, for 224 line
+ * games, 8 rows down. The rows outside the picture are cleared to black. */
+static void S9xSetupScreenPointers(void)
+{
+   uint32_t h = IPPU.RenderedScreenHeight;
+   uint32_t top;
+   int32_t shift;
+   uint8_t* sub;
+
+   if (!S9xFrameBuffer)
+      return;
+   if (h == 0 || h > SNES_HEIGHT_EXTENDED)  /* not set yet (before the first reset) */
+      h = IPPU.RenderedScreenHeight = SNES_HEIGHT;
+   top = (h < SNES_FB_HEIGHT - 1) ? (SNES_FB_HEIGHT - h) / 2 : 0;
+   shift = ((int32_t) top * SNES_VIS_WIDTH - SNES_VIS_LEFT) * 2; /* bytes */
+   sub = S9xSubFrameBuffer ? S9xSubFrameBuffer : S9xFrameBuffer;
+
+   GFX.Screen = S9xFrameBuffer + shift;
+   SubScreenSeparate = S9xSubFrameBuffer ? S9xSubFrameBuffer + shift : NULL;
+   /* decided per batch in S9xUpdateScreen; this is the default between batches */
+   GFX.SubScreen = (S9xSubScreenMode == SUBSCREEN_SEPARATE) ? sub + shift : GFX.Screen;
+   GFX.ZBuffer = S9xZBufferMem - SNES_VIS_LEFT;
+   GFX.SubZBuffer = S9xSubZBufferMem - SNES_VIS_LEFT;
+
+   /* black border above and below the picture (BLACK is 0 in RGB565) */
+   memset(S9xFrameBuffer, 0, top * SNES_VIS_WIDTH * 2);
+   memset(S9xFrameBuffer + (top + h) * SNES_VIS_WIDTH * 2, 0, (SNES_FB_HEIGHT - top - h) * SNES_VIS_WIDTH * 2);
+}
+
+/* Called by the port when it hands over a new back buffer. Takes effect immediately,
+ * because S9xStartScreenRefresh for this frame may already have run (a long DMA can
+ * run past line 1 before S9xMainLoop returns). */
+void S9xSetFrameBuffers(uint8_t* fb, uint8_t* sub_fb)
+{
+   S9xFrameBuffer = fb;
+   S9xSubFrameBuffer = sub_fb;
+   S9xSetupScreenPointers();
+   GFX.DepthDelta = GFX.SubZBuffer - GFX.ZBuffer;
+   GFX.Delta = (GFX.SubScreen - GFX.Screen) >> 1;
+}
 
 bool S9xInitGFX(void)
 {
@@ -246,46 +302,21 @@ void S9xStartScreenRefresh(void)
    if (IPPU.RenderThisFrame)
    {
       IPPU.PreviousLine = IPPU.CurrentLine = 0;
+      S9xBackdropFrom = 0;
+      S9xRaster.Runs = 0;
 
-      if (PPU.BGMode == 5 || PPU.BGMode == 6)
-         IPPU.Interlace = (Memory.FillRAM[0x2133] & 1);
-      if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
-      {
-         IPPU.RenderedScreenWidth = 512;
-         IPPU.DoubleWidthPixels = true;
-         IPPU.HalfWidthPixels = false;
-
-         if (IPPU.Interlace)
-         {
-            IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
-            IPPU.DoubleHeightPixels = true;
-            GFX.Pitch2 = GFX.RealPitch;
-            GFX.Pitch = GFX.RealPitch * 2;
-            GFX.PPL = GFX.PPLx2 = GFX.RealPitch;
-         }
-         else
-         {
-            IPPU.RenderedScreenHeight = PPU.ScreenHeight;
-            GFX.Pitch2 = GFX.Pitch = GFX.RealPitch;
-            IPPU.DoubleHeightPixels = false;
-            GFX.PPL = GFX.Pitch >> 1;
-            GFX.PPLx2 = GFX.PPL << 1;
-         }
-      }
-      else
-      {
-         IPPU.RenderedScreenWidth = 256;
-         IPPU.RenderedScreenHeight = PPU.ScreenHeight;
-         IPPU.DoubleWidthPixels = false;
-         IPPU.HalfWidthPixels = false;
-         IPPU.DoubleHeightPixels = false;
-         {
-            GFX.Pitch2 = GFX.Pitch = GFX.RealPitch;
-            GFX.PPL = GFX.PPLx2 >> 1;
-            GFX.ZPitch = GFX.RealPitch;
-            GFX.ZPitch >>= 1;
-         }
-      }
+      /* Pico Held 2: always render 256 (240 visible) x ScreenHeight. Hi-res modes
+       * 5/6 are drawn at half width (see S9xUpdateScreen), interlace is ignored. */
+      IPPU.Interlace = false;
+      IPPU.RenderedScreenWidth = 256;
+      IPPU.RenderedScreenHeight = PPU.ScreenHeight;
+      IPPU.DoubleWidthPixels = false;
+      IPPU.HalfWidthPixels = (PPU.BGMode == 5 || PPU.BGMode == 6);
+      IPPU.DoubleHeightPixels = false;
+      GFX.Pitch2 = GFX.Pitch = GFX.RealPitch;
+      GFX.PPL = GFX.PPLx2 >> 1;
+      GFX.ZPitch = GFX.RealPitch >> 1;
+      S9xSetupScreenPointers();
 
       PPU.RecomputeClipWindows = true;
       GFX.DepthDelta = GFX.SubZBuffer - GFX.ZBuffer;
@@ -296,7 +327,7 @@ void S9xStartScreenRefresh(void)
       IPPU.FrameCount = 0;
 }
 
-void RenderLine(uint8_t C)
+void __not_in_flash_func(RenderLine)(uint8_t C)
 {
    if (IPPU.RenderThisFrame)
    {
@@ -338,7 +369,7 @@ void RenderLine(uint8_t C)
       /* XXX: Check ForceBlank? Or anything else? */
       if (IPPU.OBJChanged)
          S9xSetupOBJ();
-      PPU.RangeTimeOver |= GFX.OBJLines[C].RTOFlags;
+      PPU.RangeTimeOver |= GFXOBJ.OBJLines[C].RTOFlags;
    }
 }
 
@@ -346,6 +377,9 @@ void S9xEndScreenRefresh(void)
 {
    if (IPPU.RenderThisFrame)
    {
+#ifdef FLUSH_STATS
+      S9xFlushReg = 0x100;   /* end of frame */
+#endif
       FLUSH_REDRAW();
       if (IPPU.ColorsChanged)
       {
@@ -365,8 +399,90 @@ void S9xEndScreenRefresh(void)
       CPU.SRAMModified = false;
 }
 
-static INLINE void SelectTileRenderer(bool normal)
+/* Raster palette (ppu.h): draw a tile that uses changing colours in pieces */
+static NormalTileRenderer  RasterTilePtr;
+static ClippedTileRenderer RasterClippedTilePtr;
+
+static bool RasterTileAffected(uint32_t Tile)
 {
+   uint32_t first = (((Tile >> 10) & TBG.PaletteMask) << TBG.PaletteShift) + TBG.StartPalette;
+   uint32_t used = TBG.PaletteShift == 2 ? 0xeu << (first & 15) : 0xfffeu;
+   return (first >> 4) == S9xRaster.Palette && (S9xRaster.Changed & used);
+}
+
+/* number of lines from Line that share their colours (at most Count); selects the colours */
+static uint32_t RasterSelect(uint32_t Line, uint32_t Count)
+{
+   uint32_t n = 1;
+   uint8_t run = S9xRaster.Run [Line];
+   while (n < Count && S9xRaster.Run [Line + n] == run)
+      n++;
+   TBG.ScreenColors = (uint16_t*) ((uintptr_t) S9xRaster.Colors [run] - (S9xRaster.Palette << 4) * sizeof(uint16_t));
+   return n;
+}
+
+static void DrawTileRaster(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+{
+   uint32_t line;
+   if (!RasterTileAffected(Tile))
+   {
+      (*RasterTilePtr)(Tile, Offset, StartLine, LineCount);
+      return;
+   }
+   /* the visible columns start at SNES_VIS_LEFT, see gfx.h */
+   line = (uint32_t) (Offset - SNES_VIS_LEFT) / GFX.PPL;
+   while (LineCount)
+   {
+      uint32_t n = RasterSelect(line, LineCount);
+      (*RasterTilePtr)(Tile, Offset, StartLine, n);
+      line += n;
+      Offset += n * GFX.PPL;
+      StartLine += n * 8;
+      LineCount -= n;
+   }
+   TBG.ScreenColors = IPPU.ScreenColors;
+}
+
+static void DrawClippedTileRaster(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
+{
+   uint32_t line;
+   if (!RasterTileAffected(Tile))
+   {
+      (*RasterClippedTilePtr)(Tile, Offset, StartPixel, Width, StartLine, LineCount);
+      return;
+   }
+   line = (uint32_t) (Offset + (int32_t) StartPixel - SNES_VIS_LEFT) / GFX.PPL;
+   while (LineCount)
+   {
+      uint32_t n = RasterSelect(line, LineCount);
+      (*RasterClippedTilePtr)(Tile, Offset, StartPixel, Width, StartLine, n);
+      line += n;
+      Offset += n * GFX.PPL;
+      StartLine += n * 8;
+      LineCount -= n;
+   }
+   TBG.ScreenColors = IPPU.ScreenColors;
+}
+
+/* after every choice of DrawTilePtr / DrawClippedTilePtr */
+static INLINE void RasterHook(void)
+{
+   if (S9xRaster.Runs)
+   {
+      RasterTilePtr = DrawTilePtr;
+      RasterClippedTilePtr = DrawClippedTilePtr;
+      DrawTilePtr = DrawTileRaster;
+      DrawClippedTilePtr = DrawClippedTileRaster;
+   }
+}
+
+void __not_in_flash_func(SelectTileRenderer)(bool normal)
+{
+   /* Pico Held 2: there are no half width colour math renderers; in hi-res
+    * (half width) mode the full width ones would overrun the visible area */
+   if (IPPU.HalfWidthPixels)
+      normal = true;
+
    if (normal)
    {
       if (IPPU.HalfWidthPixels)
@@ -426,9 +542,10 @@ static INLINE void SelectTileRenderer(bool normal)
             break;
       }
    }
+   RasterHook();
 }
 
-IRAM_ATTR void S9xSetupOBJ(void)
+void __not_in_flash_func(S9xSetupOBJ)(void)
 {
    int32_t Height;
    uint8_t S;
@@ -488,8 +605,8 @@ IRAM_ATTR void S9xSetupOBJ(void)
       memset(LineOBJ, 0, sizeof(LineOBJ));
       for (i = 0; i < SNES_HEIGHT_EXTENDED; i++)
       {
-         GFX.OBJLines[i].RTOFlags = 0;
-         GFX.OBJLines[i].Tiles = SNES_SPRITE_TILE_PER_LINE;
+         GFXOBJ.OBJLines[i].RTOFlags = 0;
+         GFXOBJ.OBJLines[i].Tiles = SNES_SPRITE_TILE_PER_LINE;
       }
       FirstSprite = PPU.FirstSprite;
       S = FirstSprite;
@@ -498,47 +615,47 @@ IRAM_ATTR void S9xSetupOBJ(void)
          int32_t HPos;
          if (PPU.OBJ[S].Size)
          {
-            GFX.OBJWidths[S] = LargeWidth;
+            GFXOBJ.OBJWidths[S] = LargeWidth;
             Height = LargeHeight;
          }
          else
          {
-            GFX.OBJWidths[S] = SmallWidth;
+            GFXOBJ.OBJWidths[S] = SmallWidth;
             Height = SmallHeight;
          }
          HPos = PPU.OBJ[S].HPos;
          if (HPos == -256)
             HPos = 256;
-         if (HPos > -GFX.OBJWidths[S] && HPos <= 256)
+         if (HPos > -GFXOBJ.OBJWidths[S] && HPos <= 256)
          {
             uint8_t line, Y;
             if (HPos < 0)
-               GFX.OBJVisibleTiles[S] = (GFX.OBJWidths[S] + HPos + 7) >> 3;
-            else if (HPos + GFX.OBJWidths[S] >= 257)
-               GFX.OBJVisibleTiles[S] = (257 - HPos + 7) >> 3;
+               GFXOBJ.OBJVisibleTiles[S] = (GFXOBJ.OBJWidths[S] + HPos + 7) >> 3;
+            else if (HPos + GFXOBJ.OBJWidths[S] >= 257)
+               GFXOBJ.OBJVisibleTiles[S] = (257 - HPos + 7) >> 3;
             else
-               GFX.OBJVisibleTiles[S] = GFX.OBJWidths[S] >> 3;
+               GFXOBJ.OBJVisibleTiles[S] = GFXOBJ.OBJWidths[S] >> 3;
             for (line = 0, Y = (uint8_t)(PPU.OBJ[S].VPos & 0xff); line < Height; Y++, line++)
             {
                if (Y >= SNES_HEIGHT_EXTENDED)
                   continue;
                if (LineOBJ[Y] >= 32)
                {
-                  GFX.OBJLines[Y].RTOFlags |= 0x40;
+                  GFXOBJ.OBJLines[Y].RTOFlags |= 0x40;
                   continue;
                }
-               GFX.OBJLines[Y].Tiles -= GFX.OBJVisibleTiles[S];
-               if (GFX.OBJLines[Y].Tiles < 0)
-                  GFX.OBJLines[Y].RTOFlags |= 0x80;
-               GFX.OBJLines[Y].OBJ[LineOBJ[Y]].Sprite = S;
+               GFXOBJ.OBJLines[Y].Tiles -= GFXOBJ.OBJVisibleTiles[S];
+               if (GFXOBJ.OBJLines[Y].Tiles < 0)
+                  GFXOBJ.OBJLines[Y].RTOFlags |= 0x80;
+               GFXOBJ.OBJLines[Y].OBJ[LineOBJ[Y]].Sprite = S;
                if (PPU.OBJ[S].VFlip)
                {
                   /* Yes, Width not Height. It so happens that the
                    * sprites with H = 2 * W flip as two W * W sprites. */
-                  GFX.OBJLines[Y].OBJ[LineOBJ[Y]].Line = line ^ (GFX.OBJWidths[S] - 1);
+                  GFXOBJ.OBJLines[Y].OBJ[LineOBJ[Y]].Line = line ^ (GFXOBJ.OBJWidths[S] - 1);
                }
                else
-                  GFX.OBJLines[Y].OBJ[LineOBJ[Y]].Line = line;
+                  GFXOBJ.OBJLines[Y].OBJ[LineOBJ[Y]].Line = line;
                LineOBJ[Y]++;
             }
          }
@@ -547,9 +664,9 @@ IRAM_ATTR void S9xSetupOBJ(void)
 
       for (Y = 0; Y < SNES_HEIGHT_EXTENDED; Y++)
          if (LineOBJ[Y] < 32) /* Add the sentinel */
-            GFX.OBJLines[Y].OBJ[LineOBJ[Y]].Sprite = -1;
+            GFXOBJ.OBJLines[Y].OBJ[LineOBJ[Y]].Sprite = -1;
       for (Y = 1; Y < SNES_HEIGHT_EXTENDED; Y++)
-         GFX.OBJLines[Y].RTOFlags |= GFX.OBJLines[Y - 1].RTOFlags;
+         GFXOBJ.OBJLines[Y].RTOFlags |= GFXOBJ.OBJLines[Y - 1].RTOFlags;
    }
    else /* evil FirstSprite+Y case */
    {
@@ -558,7 +675,13 @@ IRAM_ATTR void S9xSetupOBJ(void)
       // uint8_t OBJOnLine[SNES_HEIGHT_EXTENDED][128];
 
       // We can't afford 30K on the stack. But maybe we have a better buffer to abuse?
-      uint8_t (*OBJOnLine)[128] = (void *)GFX.SubScreen;
+      /* Scratch memory: the separate sub screen buffer if there is one - it holds
+       * nothing that is needed between batches. Not the frame buffer: when the
+       * sprites change in the middle of a frame, that would overwrite lines that
+       * are already drawn (an artefact of the shared sub screen).
+       * (+ SNES_VIS_LEFT: GFX.SubScreen points 8 pixels before the frame buffer row) */
+      uint8_t (*OBJOnLine)[128] = S9xSubFrameBuffer ? (void *) S9xSubFrameBuffer
+                                                     : (void *)(GFX.SubScreen + SNES_VIS_LEFT * 2);
 
       /* We only initialise this per line, as needed. [Neb]
        * Bonus: We can quickly avoid looping if a line has no OBJs. */
@@ -570,26 +693,26 @@ IRAM_ATTR void S9xSetupOBJ(void)
          int32_t HPos;
          if (PPU.OBJ[S].Size)
          {
-            GFX.OBJWidths[S] = LargeWidth;
+            GFXOBJ.OBJWidths[S] = LargeWidth;
             Height = LargeHeight;
          }
          else
          {
-            GFX.OBJWidths[S] = SmallWidth;
+            GFXOBJ.OBJWidths[S] = SmallWidth;
             Height = SmallHeight;
          }
          HPos = PPU.OBJ[S].HPos;
          if (HPos == -256)
             HPos = 256;
-         if (HPos > -GFX.OBJWidths[S] && HPos <= 256)
+         if (HPos > -GFXOBJ.OBJWidths[S] && HPos <= 256)
          {
             uint8_t line, Y;
             if (HPos < 0)
-               GFX.OBJVisibleTiles[S] = (GFX.OBJWidths[S] + HPos + 7) >> 3;
-            else if (HPos + GFX.OBJWidths[S] >= 257)
-               GFX.OBJVisibleTiles[S] = (257 - HPos + 7) >> 3;
+               GFXOBJ.OBJVisibleTiles[S] = (GFXOBJ.OBJWidths[S] + HPos + 7) >> 3;
+            else if (HPos + GFXOBJ.OBJWidths[S] >= 257)
+               GFXOBJ.OBJVisibleTiles[S] = (257 - HPos + 7) >> 3;
             else
-               GFX.OBJVisibleTiles[S] = GFX.OBJWidths[S] >> 3;
+               GFXOBJ.OBJVisibleTiles[S] = GFXOBJ.OBJWidths[S] >> 3;
             for (line = 0, Y = (uint8_t)(PPU.OBJ[S].VPos & 0xff); line < Height; Y++, line++)
             {
                if (Y >= SNES_HEIGHT_EXTENDED)
@@ -603,7 +726,7 @@ IRAM_ATTR void S9xSetupOBJ(void)
                {
                   /* Yes, Width not Height. It so happens that the
                    * sprites with H=2*W flip as two WxW sprites. */
-                  OBJOnLine[Y][S] = (line ^ (GFX.OBJWidths[S] - 1)) | 0x80;
+                  OBJOnLine[Y][S] = (line ^ (GFXOBJ.OBJWidths[S] - 1)) | 0x80;
                }
                else
                   OBJOnLine[Y][S] = line | 0x80;
@@ -614,8 +737,8 @@ IRAM_ATTR void S9xSetupOBJ(void)
       /* Now go through and pull out those OBJ that are actually visible. */
       for (Y = 0; Y < SNES_HEIGHT_EXTENDED; Y++)
       {
-         GFX.OBJLines[Y].RTOFlags = Y ? GFX.OBJLines[Y - 1].RTOFlags : 0;
-         GFX.OBJLines[Y].Tiles = SNES_SPRITE_TILE_PER_LINE;
+         GFXOBJ.OBJLines[Y].RTOFlags = Y ? GFXOBJ.OBJLines[Y - 1].RTOFlags : 0;
+         GFXOBJ.OBJLines[Y].Tiles = SNES_SPRITE_TILE_PER_LINE;
          j = 0;
          if (AnyOBJOnLine[Y])
          {
@@ -627,27 +750,27 @@ IRAM_ATTR void S9xSetupOBJ(void)
                {
                   if (j >= 32)
                   {
-                     GFX.OBJLines[Y].RTOFlags |= 0x40;
+                     GFXOBJ.OBJLines[Y].RTOFlags |= 0x40;
                      break;
                   }
-                  GFX.OBJLines[Y].Tiles -= GFX.OBJVisibleTiles[S];
-                  if (GFX.OBJLines[Y].Tiles < 0)
-                     GFX.OBJLines[Y].RTOFlags |= 0x80;
-                  GFX.OBJLines[Y].OBJ[j].Sprite = S;
-                  GFX.OBJLines[Y].OBJ[j++].Line = OBJOnLine[Y][S] & ~0x80;
+                  GFXOBJ.OBJLines[Y].Tiles -= GFXOBJ.OBJVisibleTiles[S];
+                  if (GFXOBJ.OBJLines[Y].Tiles < 0)
+                     GFXOBJ.OBJLines[Y].RTOFlags |= 0x80;
+                  GFXOBJ.OBJLines[Y].OBJ[j].Sprite = S;
+                  GFXOBJ.OBJLines[Y].OBJ[j++].Line = OBJOnLine[Y][S] & ~0x80;
                }
                S = (S + 1) & 0x7F;
             } while (S != FirstSprite);
          }
          if (j < 32)
-            GFX.OBJLines[Y].OBJ[j].Sprite = -1;
+            GFXOBJ.OBJLines[Y].OBJ[j].Sprite = -1;
       }
    }
 
    IPPU.OBJChanged = false;
 }
 
-IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
+static void __not_in_flash_func(DrawOBJS)(bool OnMain, uint8_t D)
 {
    struct
    {
@@ -657,25 +780,25 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
 
    int32_t clipcount;
    uint32_t Y, Offset;
-   BG.BitShift = 4;
-   BG.TileShift = 5;
-   BG.TileAddress = PPU.OBJNameBase;
-   BG.StartPalette = 128;
-   BG.PaletteShift = 4;
-   BG.PaletteMask = 7;
-   BG.Depth = TILE_4BIT;
-   BG.Buffer = IPPU.TileCache;
-   BG.Buffered = IPPU.TileCached;
-   BG.NameSelect = PPU.OBJNameSelect;
-   BG.DirectColourMode = false;
+   TBG.BitShift = 4;
+   TBG.TileShift = 5;
+   TBG.TileAddress = PPU.OBJNameBase;
+   TBG.StartPalette = 128;
+   TBG.PaletteShift = 4;
+   TBG.PaletteMask = 7;
+   TBG.Depth = TILE_4BIT;
+   TBG.Buffer = IPPU.TileCache + (TILE_CACHE_BASE(TILE_4BIT) << 6);
+   TBG.Buffered = IPPU.TileCached + TILE_CACHE_BASE(TILE_4BIT);
+   TBG.NameSelect = PPU.OBJNameSelect;
+   TBG.DirectColourMode = false;
    GFX.PixSize = 1;
    clipcount = GFX.pCurrentClip->Count [4];
 
    if (!clipcount)
    {
-      Windows[0].Pos = 0;
+      Windows[0].Pos = SNES_VIS_LEFT;
       Windows[0].Value = true;
-      Windows[1].Pos = 256;
+      Windows[1].Pos = SNES_VIS_RIGHT;
       Windows[1].Value = false;
       Windows[2].Pos = 1000;
       Windows[2].Value = false;
@@ -722,17 +845,9 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
        * to stop SelectTileRenderer from being called when it causes
        * problems. */
       OnMain = false;
-      GFX.PixSize = 2;
-      if (IPPU.DoubleHeightPixels)
-      {
-         DrawTilePtr = DrawTile16x2x2;
-         DrawClippedTilePtr = DrawClippedTile16x2x2;
-      }
-      else
-      {
-         DrawTilePtr = DrawTile16x2;
-         DrawClippedTilePtr = DrawClippedTile16x2;
-      }
+      /* Pico Held 2: hi-res is drawn at half width, so sprites keep their normal size */
+      DrawTilePtr = DrawTile16;
+      DrawClippedTilePtr = DrawClippedTile16;
    }
    else
    {
@@ -740,14 +855,16 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
       DrawClippedTilePtr = DrawClippedTile16;
    }
 
+   RasterHook();
+
    GFX.Z1 = D + 2;
 
    for (Y = GFX.StartY, Offset = Y * GFX.PPL; Y <= GFX.EndY; Y++, Offset += GFX.PPL)
    {
       int32_t I = 0;
-      int32_t tiles = GFX.OBJLines[Y].Tiles;
+      int32_t tiles = GFXOBJ.OBJLines[Y].Tiles;
       int32_t S;
-      for (S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < 32; S = GFX.OBJLines[Y].OBJ[++I].Sprite)
+      for (S = GFXOBJ.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < 32; S = GFXOBJ.OBJLines[Y].OBJ[++I].Sprite)
       {
          int32_t TileInc = 1;
          int32_t TileLine;
@@ -758,20 +875,20 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
          int32_t t, O;
          int32_t X;
 
-         tiles += GFX.OBJVisibleTiles[S];
+         tiles += GFXOBJ.OBJVisibleTiles[S];
          if (tiles <= 0)
             continue;
 
          if (OnMain && SUB_OR_ADD(4))
             SelectTileRenderer(!GFX.Pseudo && PPU.OBJ [S].Palette < 4);
 
-         BaseTile = (((GFX.OBJLines[Y].OBJ[I].Line << 1) + (PPU.OBJ[S].Name & 0xf0)) & 0xf0) | (PPU.OBJ[S].Name & 0x100) | (PPU.OBJ[S].Palette << 10);
+         BaseTile = (((GFXOBJ.OBJLines[Y].OBJ[I].Line << 1) + (PPU.OBJ[S].Name & 0xf0)) & 0xf0) | (PPU.OBJ[S].Name & 0x100) | (PPU.OBJ[S].Palette << 10);
          TileX = PPU.OBJ[S].Name & 0x0f;
-         TileLine = (GFX.OBJLines[Y].OBJ[I].Line & 7) * 8;
+         TileLine = (GFXOBJ.OBJLines[Y].OBJ[I].Line & 7) * 8;
 
          if (PPU.OBJ[S].HFlip)
          {
-            TileX = (TileX + (GFX.OBJWidths[S] >> 3) - 1) & 0x0f;
+            TileX = (TileX + (GFXOBJ.OBJWidths[S] >> 3) - 1) & 0x0f;
             BaseTile |= H_FLIP;
             TileInc = -1;
          }
@@ -781,7 +898,7 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
          X = PPU.OBJ[S].HPos;
          if (X == -256)
             X = 256;
-         for (t = tiles, O = Offset + X * GFX.PixSize; X <= 256 && X < PPU.OBJ[S].HPos + GFX.OBJWidths[S]; TileX = (TileX + TileInc) & 0x0f, X += 8, O += 8 * GFX.PixSize)
+         for (t = tiles, O = Offset + X * GFX.PixSize; X <= 256 && X < PPU.OBJ[S].HPos + GFXOBJ.OBJWidths[S]; TileX = (TileX + TileInc) & 0x0f, X += 8, O += 8 * GFX.PixSize)
          {
             if (X < -7 || --t < 0 || X == 256)
                continue;
@@ -823,7 +940,7 @@ IRAM_ATTR static void DrawOBJS(bool OnMain, uint8_t D)
    }
 }
 
-IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
+static void __not_in_flash_func(DrawBackgroundMosaic)(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
 {
    uint32_t Lines;
    uint32_t OffsetMask;
@@ -840,9 +957,9 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
    depths[1] = Z2;
 
    if (BGMode == 0)
-      BG.StartPalette = bg << 5;
+      TBG.StartPalette = bg << 5;
    else
-      BG.StartPalette = 0;
+      TBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -872,7 +989,7 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (TBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -921,13 +1038,15 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
 
       b1 += (ScreenLine & 0x1f) << 5;
       b2 += (ScreenLine & 0x1f) << 5;
-      Right = 256 << m5;
+      Left = SNES_VIS_LEFT << m5;
+      Right = SNES_VIS_RIGHT << m5;
 
       HOffset <<= m5;
 
       ClipCount = GFX.pCurrentClip->Count [bg];
-      HPos = HOffset;
-      PixWidth = (PPU.Mosaic << m5);
+      /* no window: start at the first visible column (inside a mosaic block) */
+      HPos = HOffset + Left;
+      PixWidth = (PPU.Mosaic << m5) - Left % (PPU.Mosaic << m5);
 
       if (!ClipCount)
          ClipCount = 1;
@@ -945,15 +1064,20 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
             HPos = HOffset + Left;
             PixWidth = (PPU.Mosaic << m5) - r;
          }
-         s = Y * GFX.PPL + Left * GFX.PixSize;
+         /* (hi-res: Left is in 512 pixel units, the screen is drawn at half width) */
+         s = Y * GFX.PPL + (IPPU.HalfWidthPixels ? Left >> 1 : Left) * GFX.PixSize;
          for (x = Left; x < Right; x += PixWidth, s += (IPPU.HalfWidthPixels ? PixWidth >> 1 : PixWidth) * GFX.PixSize, HPos += PixWidth, PixWidth = (PPU.Mosaic << m5))
          {
-            uint32_t Quot = (HPos & OffsetMask) >> 3;
+            uint32_t Quot;
+            /* A mosaic block is aligned to the screen and shows its leftmost pixel, even if
+             * the drawn part starts inside the block (clip window or first visible column). */
+            HPos = HOffset + x - x % (PPU.Mosaic << m5);
+            Quot = (HPos & OffsetMask) >> 3;
 
             if (x + PixWidth >= Right)
                PixWidth = Right - x;
 
-            if (BG.TileSize == 8 && !m5)
+            if (TBG.TileSize == 8 && !m5)
             {
                if (Quot > 31)
                   t = b2 + (Quot & 0x1f);
@@ -972,7 +1096,7 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
             /* Draw tile... */
-            if (BG.TileSize != 8)
+            if (TBG.TileSize != 8)
             {
                if (Tile & H_FLIP)
                {
@@ -1022,7 +1146,7 @@ IRAM_ATTR static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t
    }
 }
 
-IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
+static void __not_in_flash_func(DrawBackgroundOffset)(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
 {
    uint32_t Tile;
    uint16_t* SC0;
@@ -1044,7 +1168,7 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
 
    depths[0] = Z1;
    depths[1] = Z2;
-   BG.StartPalette = 0;
+   TBG.StartPalette = 0;
    BPS0 = (uint16_t*) &Memory.VRAM[PPU.BG[2].SCBase << 1];
 
    if (PPU.BG[2].SCSize & 1)
@@ -1092,7 +1216,7 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
 
    OffsetEnableMask = 1 << (bg + 13);
 
-   if (BG.TileSize == 16)
+   if (TBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -1165,8 +1289,8 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
 
          if (!GFX.pCurrentClip->Count [bg])
          {
-            Left = 0;
-            Right = 256;
+            Left = SNES_VIS_LEFT;
+            Right = SNES_VIS_RIGHT;
          }
          else
          {
@@ -1264,7 +1388,7 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
 
             Quot = HPos >> 3;
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                if (Quot > 31)
                   t = b2 + (Quot & 0x1f);
@@ -1292,7 +1416,7 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, Offset, Count, VirtAlign, Lines);
             else
             {
@@ -1318,7 +1442,7 @@ IRAM_ATTR static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t
    }
 }
 
-IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
+static void __not_in_flash_func(DrawBackgroundMode5)(uint32_t bg, uint8_t Z1, uint8_t Z2)
 {
    uint32_t Tile;
    uint16_t* SC0;
@@ -1332,16 +1456,28 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
    int32_t endy;
    uint8_t depths[2];
 
-   if (IPPU.Interlace)
+   if (false /* Pico Held 2: no interlace */)
    {
       GFX.Pitch = GFX.RealPitch;
       GFX.PPL = GFX.PPLx2 >> 1;
    }
 
    GFX.PixSize = 1;
+   /* Pico Held 2: hi-res is drawn at half width - the full width renderers would
+    * draw 8 pixels per 4 pixel step and overrun the visible area */
+   if (IPPU.HalfWidthPixels)
+   {
+      DrawHiResTilePtr = DrawTile16HalfWidth;
+      DrawHiResClippedTilePtr = DrawClippedTile16HalfWidth;
+   }
+   else
+   {
+      DrawHiResTilePtr = DrawTile16;
+      DrawHiResClippedTilePtr = DrawClippedTile16;
+   }
    depths[0]       = Z1;
    depths[1]       = Z2;
-   BG.StartPalette = 0;
+   TBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -1369,14 +1505,14 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (TBG.TileSize == 16)
       VOffsetShift = 4;
    else
       VOffsetShift = 3;
 
-   endy = IPPU.Interlace ? 1 + (GFX.EndY << 1) : GFX.EndY;
+   endy = false /* Pico Held 2: no interlace */ ? 1 + (GFX.EndY << 1) : GFX.EndY;
 
-   for (Y = IPPU.Interlace ? GFX.StartY << 1 : GFX.StartY; Y <= endy; Y += Lines)
+   for (Y = false /* Pico Held 2: no interlace */ ? GFX.StartY << 1 : GFX.StartY; Y <= endy; Y += Lines)
    {
       int32_t ScreenLine;
       int32_t t1;
@@ -1385,7 +1521,7 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
       uint16_t* b2;
       int32_t clipcount;
       int32_t clip;
-      int32_t y = IPPU.Interlace ? (Y >> 1) : Y;
+      int32_t y = false /* Pico Held 2: no interlace */ ? (Y >> 1) : Y;
       uint32_t VOffset = LineData [y].BG[bg].VOffset;
       uint32_t HOffset = LineData [y].BG[bg].HOffset;
       int32_t VirtAlign = (Y + VOffset) & 7;
@@ -1436,8 +1572,8 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
 
          if (!GFX.pCurrentClip->Count [bg])
          {
-            Left = 0;
-            Right = 512;
+            Left = SNES_VIS_LEFT * 2;
+            Right = SNES_VIS_RIGHT * 2;
          }
          else
          {
@@ -1469,7 +1605,7 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResClippedTilePtr)(Tile + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
@@ -1509,7 +1645,7 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
          {
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResTilePtr)(Tile + (Quot & 1), s, VirtAlign, Lines);
@@ -1543,7 +1679,7 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
          {
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResClippedTilePtr)(Tile + (Quot & 1), s, 0, Count, VirtAlign, Lines);
@@ -1571,7 +1707,7 @@ IRAM_ATTR static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
    GFX.PPL = IPPU.DoubleHeightPixels ? GFX.PPLx2 : (GFX.PPLx2 >> 1);
 }
 
-IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
+static void __not_in_flash_func(DrawBackground)(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
 {
    uint32_t Tile;
    uint16_t* SC0;
@@ -1586,17 +1722,17 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
    int32_t OffsetShift;
    GFX.PixSize = 1;
 
-   BG.TileSize = BGSizes [PPU.BG[bg].BGSize];
-   BG.BitShift = BitShifts[BGMode][bg];
-   BG.TileShift = TileShifts[BGMode][bg];
-   BG.TileAddress = PPU.BG[bg].NameBase << 1;
-   BG.NameSelect = 0;
-   BG.Depth = Depths [BGMode][bg];
-   BG.Buffer = IPPU.TileCache;
-   BG.Buffered = IPPU.TileCached;
-   BG.PaletteShift = PaletteShifts[BGMode][bg];
-   BG.PaletteMask = PaletteMasks[BGMode][bg];
-   BG.DirectColourMode = (BGMode == 3 || BGMode == 4) && bg == 0 && (GFX.r2130 & 1);
+   TBG.TileSize = BGSizes [PPU.BG[bg].BGSize];
+   TBG.BitShift = BitShifts[BGMode][bg];
+   TBG.TileShift = TileShifts[BGMode][bg];
+   TBG.TileAddress = PPU.BG[bg].NameBase << 1;
+   TBG.NameSelect = 0;
+   TBG.Depth = Depths [BGMode][bg];
+   TBG.Buffer = IPPU.TileCache + (TILE_CACHE_BASE(TBG.Depth) << 6);
+   TBG.Buffered = IPPU.TileCached + TILE_CACHE_BASE(TBG.Depth);
+   TBG.PaletteShift = PaletteShifts[BGMode][bg];
+   TBG.PaletteMask = PaletteMasks[BGMode][bg];
+   TBG.DirectColourMode = (BGMode == 3 || BGMode == 4) && bg == 0 && (GFX.r2130 & 1);
 
    if (PPU.BGMosaic [bg] && PPU.Mosaic > 1)
    {
@@ -1620,9 +1756,9 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
    depths [1] = Z2;
 
    if (BGMode == 0)
-      BG.StartPalette = bg << 5;
+      TBG.StartPalette = bg << 5;
    else
-      BG.StartPalette = 0;
+      TBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -1650,7 +1786,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (TBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -1718,8 +1854,8 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
 
          if (!GFX.pCurrentClip->Count [bg])
          {
-            Left = 0;
-            Right = 256;
+            Left = SNES_VIS_LEFT;
+            Right = SNES_VIS_RIGHT;
          }
          else
          {
@@ -1734,7 +1870,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
          HPos = (HOffset + Left) & OffsetMask;
          Quot = HPos >> 3;
 
-         if (BG.TileSize == 8)
+         if (TBG.TileSize == 8)
          {
             if (Quot > 31)
                t = b2 + (Quot & 0x1f);
@@ -1761,7 +1897,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, Offset, Count, VirtAlign, Lines);
             else if (!(Tile & (V_FLIP | H_FLIP))) /* Normal, unflipped */
                (*DrawClippedTilePtr)(Tile + t1 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
@@ -1775,7 +1911,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
             else /* V flip only */
                (*DrawClippedTilePtr)(Tile + t2 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                t++;
                if (Quot == 31)
@@ -1805,7 +1941,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize != 8)
+            if (TBG.TileSize != 8)
             {
                if (Tile & H_FLIP) /* Horizontal flip, but what about vertical flip? */
                {
@@ -1822,7 +1958,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
             else
                (*DrawTilePtr)(Tile, s, VirtAlign, Lines);
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
             {
                t++;
                if (Quot == 31)
@@ -1845,7 +1981,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (TBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, 0, Count, VirtAlign, Lines);
             else
             {
@@ -1866,13 +2002,27 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
    }
 }
 
+#ifdef M7_CACHESIM   /* host test only: XIP cache simulation of the Mode 7 VRAM reads, pixel and variant counts */
+void m7_trace(uint32_t a, uint32_t b);
+#define M7_TRACE(a, b) m7_trace(a, b)
+extern uint32_t m7_oob, m7_rep[4];
+#define M7_OOB() (m7_oob += 1)
+void m7_var(const char*);
+#define M7_VAR() m7_var(__func__)
+#define M7_REP() (m7_rep[PPU.Mode7Repeat & 3] += (Right > Left) ? Right - Left : 0)
+#else
+#define M7_TRACE(a, b)
+#define M7_OOB()
+#define M7_REP()
+#define M7_VAR()
+#endif
 #define RENDER_BACKGROUND_MODE7(TYPE,FUNC) \
     uint32_t clip; \
     int32_t aa, cc; \
     int32_t dir; \
     int32_t startx, endx; \
-    uint32_t Left = 0; \
-    uint32_t Right = 256; \
+    uint32_t Left = SNES_VIS_LEFT; \
+    uint32_t Right = SNES_VIS_RIGHT; \
     uint32_t ClipCount; \
     uint16_t* ScreenColors = IPPU.ScreenColors; \
     uint8_t* VRAM1; \
@@ -1955,6 +2105,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
        AA = l->MatrixA * xx; \
        CC = l->MatrixC * xx; \
 \
+       M7_REP(); \
        if (!PPU.Mode7Repeat) \
        { \
       int32_t x; \
@@ -1964,6 +2115,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
           int32_t Y = ((CC + DD) >> 8) & 0x3ff; \
           uint8_t *TileData = VRAM1 + (Memory.VRAM[((Y & ~7) << 5) + ((X >> 2) & ~1)] << 7); \
           uint32_t b = TileData[((Y & 7) << 4) + ((X & 7) << 1)]; \
+          M7_TRACE(((Y & ~7) << 5) + ((X >> 2) & ~1), (uint32_t) (TileData - Memory.VRAM) + ((Y & 7) << 4) + ((X & 7) << 1)); \
           GFX.Z1 = Mode7Depths [(b & GFX.Mode7PriorityMask) >> 7]; \
           if (GFX.Z1 > *d && (b & GFX.Mode7Mask) ) \
           { \
@@ -1984,6 +2136,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
           { \
          uint8_t *TileData = VRAM1 + (Memory.VRAM[((Y & ~7) << 5) + ((X >> 2) & ~1)] << 7); \
          uint32_t b = TileData[((Y & 7) << 4) + ((X & 7) << 1)]; \
+         M7_TRACE(((Y & ~7) << 5) + ((X >> 2) & ~1), (uint32_t) (TileData - Memory.VRAM) + ((Y & 7) << 4) + ((X & 7) << 1)); \
          GFX.Z1 = Mode7Depths [(b & GFX.Mode7PriorityMask) >> 7]; \
          if (GFX.Z1 > *d && (b & GFX.Mode7Mask) ) \
          { \
@@ -1993,6 +2146,7 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
           } \
           else \
           { \
+         M7_OOB(); \
          if (PPU.Mode7Repeat == 3) \
          { \
              uint32_t b; \
@@ -2012,33 +2166,39 @@ IRAM_ATTR static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, u
    } \
     }
 
-IRAM_ATTR static void DrawBGMode7Background(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint8_t, (uint8_t) (b & GFX.Mode7Mask))
 }
 
-IRAM_ATTR static void DrawBGMode7Background16(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint16_t, ScreenColors [b & GFX.Mode7Mask]);
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Add(uint8_t * Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Add)(uint8_t * Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_ADD(ScreenColors[b & GFX.Mode7Mask], p[GFX.Delta]) : COLOR_ADD(ScreenColors[b & GFX.Mode7Mask], GFX.FixedColour)) : ScreenColors[b & GFX.Mode7Mask]);
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Add1_2(uint8_t * Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Add1_2)(uint8_t * Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_ADD1_2(ScreenColors[b & GFX.Mode7Mask], p[GFX.Delta]) : COLOR_ADD(ScreenColors[b & GFX.Mode7Mask], GFX.FixedColour)) : ScreenColors[b & GFX.Mode7Mask]);
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Sub(uint8_t * Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Sub)(uint8_t * Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_SUB(ScreenColors[b & GFX.Mode7Mask], p[GFX.Delta]) : COLOR_SUB(ScreenColors[b & GFX.Mode7Mask], GFX.FixedColour)) : ScreenColors[b & GFX.Mode7Mask]);
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Sub1_2(uint8_t * Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Sub1_2)(uint8_t * Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_SUB1_2(ScreenColors[b & GFX.Mode7Mask], p[GFX.Delta]) : COLOR_SUB(ScreenColors[b & GFX.Mode7Mask], GFX.FixedColour)) : ScreenColors[b & GFX.Mode7Mask]);
 }
 
@@ -2052,8 +2212,8 @@ IRAM_ATTR static void DrawBGMode7Background16Sub1_2(uint8_t * Screen, int32_t bg
     uint8_t *Depth; \
     uint32_t Line; \
     SLineMatrixData *l; \
-    uint32_t Left = 0; \
-    uint32_t Right = 256; \
+    uint32_t Left = SNES_VIS_LEFT; \
+    uint32_t Right = SNES_VIS_RIGHT; \
     bool allowSimpleCase = false; \
     uint8_t *VRAM1 = Memory.VRAM + 1; \
     uint32_t b; \
@@ -2431,7 +2591,7 @@ IRAM_ATTR static void DrawBGMode7Background16Sub1_2(uint8_t * Screen, int32_t bg
         } \
     }
 
-IRAM_ATTR static uint32_t Q_INTERPOLATE(uint32_t A, uint32_t B, uint32_t C, uint32_t D)
+static uint32_t __not_in_flash_func(Q_INTERPOLATE)(uint32_t A, uint32_t B, uint32_t C, uint32_t D)
 {
    uint32_t x = ((A >> 2) & HIGH_BITS_SHIFTED_TWO_MASK) + ((B >> 2) & HIGH_BITS_SHIFTED_TWO_MASK) + ((C >> 2) & HIGH_BITS_SHIFTED_TWO_MASK) + ((D >> 2) & HIGH_BITS_SHIFTED_TWO_MASK);
    uint32_t y = (A & TWO_LOW_BITS_MASK) + (B & TWO_LOW_BITS_MASK) + (C & TWO_LOW_BITS_MASK) + (D & TWO_LOW_BITS_MASK);
@@ -2439,28 +2599,33 @@ IRAM_ATTR static uint32_t Q_INTERPOLATE(uint32_t A, uint32_t B, uint32_t C, uint
    return x + y;
 }
 
-IRAM_ATTR static void DrawBGMode7Background16_i(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16_i)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7_i(uint16_t, theColor, (ScreenColors[b & GFX.Mode7Mask]));
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Add_i(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Add_i)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7_i(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? (COLOR_ADD(theColor, p[GFX.Delta])) : (COLOR_ADD(theColor, GFX.FixedColour))) : theColor, (ScreenColors[b & GFX.Mode7Mask]));
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Add1_2_i(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Add1_2_i)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7_i(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_ADD1_2(theColor, p[GFX.Delta]) : COLOR_ADD(theColor, GFX.FixedColour)) : theColor, (ScreenColors[b & GFX.Mode7Mask]));
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Sub_i(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Sub_i)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7_i(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_SUB(theColor, p[GFX.Delta]) : COLOR_SUB(theColor, GFX.FixedColour)) : theColor, (ScreenColors[b & GFX.Mode7Mask]));
 }
 
-IRAM_ATTR static void DrawBGMode7Background16Sub1_2_i(uint8_t* Screen, int32_t bg)
+static void __not_in_flash_func(DrawBGMode7Background16Sub1_2_i)(uint8_t* Screen, int32_t bg)
 {
+   M7_VAR();
    RENDER_BACKGROUND_MODE7_i(uint16_t, *(d + GFX.DepthDelta) ? (*(d + GFX.DepthDelta) != 1 ? COLOR_SUB1_2(theColor, p[GFX.Delta]) : COLOR_SUB(theColor, GFX.FixedColour)) : theColor, (ScreenColors[b & GFX.Mode7Mask]));
 }
 
@@ -2598,12 +2763,28 @@ static void RenderScreen(uint8_t* Screen, bool sub, bool force_no_add, uint8_t D
    }
 }
 
-IRAM_ATTR void S9xUpdateScreen(void)
+/* Backdrop loops: step over four pixels at once when the main screen covers them all */
+typedef uint32_t __attribute__((may_alias)) zbuf_word_t;
+#define SKIP_COVERED(d, p, advance) \
+   if (!((uintptr_t) (d) & 3) && (d) + 4 <= e) \
+   { \
+      uint32_t z = *(const zbuf_word_t*) (d); \
+      if (!((z - 0x01010101u) & ~z & 0x80808080u)) \
+      { \
+         (d) += 4; \
+         (p) += 4; \
+         advance; \
+         continue; \
+      } \
+   }
+
+void __not_in_flash_func(S9xUpdateScreen)(void)
 {
-   int32_t x2 = 1;
-   uint32_t starty, endy, black;
+   uint32_t starty, endy;
 
    GFX.S = GFX.Screen;
+   /* Pico Held 2: hi-res (mode 5/6) is drawn at half width, decided per batch of lines */
+   IPPU.HalfWidthPixels = (PPU.BGMode == 5 || PPU.BGMode == 6);
    GFX.r2131 = Memory.FillRAM [0x2131];
    GFX.r212c = Memory.FillRAM [0x212c];
    GFX.r212d = Memory.FillRAM [0x212d];
@@ -2620,74 +2801,24 @@ IRAM_ATTR void S9xUpdateScreen(void)
    }
 
    GFX.StartY = IPPU.PreviousLine;
-   if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
-      GFX.EndY = PPU.ScreenHeight - 1;
+   /* the frame buffer layout was chosen for RenderedScreenHeight at the start of the
+    * frame - a switch to 239 lines in the middle of the frame must not draw beyond it */
+   if ((GFX.EndY = IPPU.CurrentLine - 1) >= IPPU.RenderedScreenHeight)
+      GFX.EndY = IPPU.RenderedScreenHeight - 1;
 
    /* XXX: Check ForceBlank? Or anything else? */
-   PPU.RangeTimeOver |= GFX.OBJLines[GFX.EndY].RTOFlags;
+   PPU.RangeTimeOver |= GFXOBJ.OBJLines[GFX.EndY].RTOFlags;
 
    starty = GFX.StartY;
    endy   = GFX.EndY;
 
-   if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace || IPPU.DoubleHeightPixels)
-   {
-      if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
-      {
-         IPPU.RenderedScreenWidth = 512;
-         x2 = 2;
-      }
+   /* backdrop colour of the lines up to here (see S9xBackdropLine in ppu.h) */
+   S9xBackdropRecord(endy + 1);
+   if (S9xRaster.Runs)
+      S9xRasterCloseRun(endy + 1);
 
-      if (IPPU.DoubleHeightPixels)
-      {
-         starty = GFX.StartY * 2;
-         endy = GFX.EndY * 2 + 1;
-      }
-
-      if ((PPU.BGMode == 5 || PPU.BGMode == 6) && !IPPU.DoubleWidthPixels)
-      {
-         /* The game has switched from lo-res to hi-res mode part way down
-          * the screen. Scale any existing lo-res pixels on screen */
-         uint32_t y;
-         for (y = 0; y < starty; y++)
-         {
-            int32_t x;
-            uint16_t* p = (uint16_t*) (GFX.Screen + y * GFX.Pitch2) + 255;
-            uint16_t* q = (uint16_t*) p + 255;
-            for (x = 255; x >= 0; x--, p--, q -= 2)
-               q[0] = q[1] = p[0];
-         }
-         IPPU.DoubleWidthPixels = true;
-         IPPU.HalfWidthPixels = false;
-      }
-      /* BJ: And we have to change the height if Interlace gets set,
-       *     too. */
-      if (IPPU.Interlace && !IPPU.DoubleHeightPixels)
-      {
-         int32_t y;
-
-         starty                    = GFX.StartY * 2;
-         endy                      = GFX.EndY * 2 + 1;
-         IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
-         IPPU.DoubleHeightPixels   = true;
-         GFX.Pitch2                = GFX.RealPitch;
-         GFX.Pitch                 = GFX.RealPitch * 2;
-         GFX.PPL                   = GFX.RealPitch;
-         GFX.PPLx2                 = GFX.RealPitch;
-
-         /* The game has switched from non-interlaced to interlaced mode
-          * part way down the screen. Scale everything. */
-         for (y = (int32_t) GFX.StartY - 1; y >= 0; y--)
-         {
-            /* memmove converted: Same malloc, different addresses, and identical addresses at line 0 [Neb]
-             * DS2 DMA notes: This code path is unused [Neb] */
-            memcpy(GFX.Screen + y * 2 * GFX.Pitch2, GFX.Screen + y * GFX.Pitch2, GFX.Pitch2);
-            /* memmove converted: Same malloc, different addresses [Neb] */
-            memcpy(GFX.Screen + (y * 2 + 1) * GFX.Pitch2, GFX.Screen + y * GFX.Pitch2, GFX.Pitch2);
-         }
-      }
-   }
-
-   black = BLACK | (BLACK << 16);
+   /* Pico Held 2: no double width / double height output (hi-res is drawn at
+    * half width, interlace is ignored), so x2 stays 1 */
 
    if (GFX.Pseudo)
    {
@@ -2696,6 +2827,41 @@ IRAM_ATTR void S9xUpdateScreen(void)
       GFX.r212d |= (Memory.FillRAM [0x212c] & 0x0f);
       GFX.r2130 |= 2;
    }
+
+   /* Sub screen buffer for this batch: the sub screen is only drawn when colour math
+    * is used (the same condition as in S9xRenderLines) */
+   {
+      bool colour_math = !PPU.ForcedBlanking && ADD_OR_SUB_ON_ANYTHING && (GFX.r2130 & 0x30) != 0x30 &&
+                         !((GFX.r2130 & 0x30) == 0x10 && IPPU.Clip[1].Count[5] == 0);
+      bool separate = SubScreenSeparate && (S9xSubScreenMode == SUBSCREEN_SEPARATE ||
+                                            (S9xSubScreenMode == SUBSCREEN_COLOUR_MATH && colour_math));
+      GFX.SubScreen = separate ? SubScreenSeparate : GFX.Screen;
+      GFX.Delta = (GFX.SubScreen - GFX.Screen) >> 1;
+   }
+
+   /* shared tables the renderer could otherwise (re)build in the middle of drawing */
+   if (IPPU.DirectColourMapsNeedRebuild)
+      S9xBuildDirectColourMaps();
+
+#if RENDER_ON_CORE1 && !defined(RENDER_CORE1_COPY)
+   S9xRenderLinesSplit(starty, endy);
+#else
+   S9xRenderLines(starty, endy);
+#endif
+
+   S9xRaster.Runs = 0;
+   IPPU.PreviousLine = IPPU.CurrentLine;
+}
+
+void __not_in_flash_func(S9xRenderLines)(uint32_t starty, uint32_t endy)
+{
+   int32_t x2 = 1;
+   uint32_t black = BLACK | (BLACK << 16);
+
+   GFX.StartY = starty;
+   GFX.EndY = endy;
+   GFX.S = GFX.Screen;
+   TBG.ScreenColors = IPPU.ScreenColors;
 
    if (!PPU.ForcedBlanking && ADD_OR_SUB_ON_ANYTHING && (GFX.r2130 & 0x30) != 0x30 && !((GFX.r2130 & 0x30) == 0x10 && IPPU.Clip[1].Count[5] == 0))
    {
@@ -2716,22 +2882,24 @@ IRAM_ATTR void S9xUpdateScreen(void)
          {
             uint32_t c;
 
-            memset(GFX.SubZBuffer + y * GFX.ZPitch, 0, IPPU.RenderedScreenWidth);
-            memset(GFX.ZBuffer + y * GFX.ZPitch, 0, IPPU.RenderedScreenWidth);
+            memset(GFX.SubZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT, 0, SNES_VIS_WIDTH);
+            memset(GFX.ZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT, 0, SNES_VIS_WIDTH);
 
             if (IPPU.Clip [0].Count [5])
             {
-               uint32_t* p = (uint32_t*)(GFX.SubScreen + y * GFX.Pitch2);
-               uint32_t* q = (uint32_t*)((uint16_t*) p + IPPU.RenderedScreenWidth);
+               uint32_t* p = (uint32_t*)((uint16_t*)(GFX.SubScreen + y * GFX.Pitch2) + SNES_VIS_LEFT);
+               uint32_t* q = (uint32_t*)((uint16_t*) p + SNES_VIS_WIDTH);
                while (p < q)
                   *p++ = black;
             }
 
             for (c = 0; c < pClip->Count [5]; c++)
             {
-               if (pClip->Right [c][5] > pClip->Left [c][5])
+               uint32_t L = pClip->Left [c][5] < SNES_VIS_LEFT ? SNES_VIS_LEFT : pClip->Left [c][5];
+               uint32_t R = pClip->Right [c][5] > SNES_VIS_RIGHT ? SNES_VIS_RIGHT : pClip->Right [c][5];
+               if (R > L)
                {
-                  memset(GFX.SubZBuffer + y * GFX.ZPitch + pClip->Left [c][5] * x2, 1, (pClip->Right [c][5] - pClip->Left [c][5]) * x2);
+                  memset(GFX.SubZBuffer + y * GFX.ZPitch + L * x2, 1, (R - L) * x2);
 
                   if (IPPU.Clip [0].Count [5])
                   {
@@ -2741,8 +2909,8 @@ IRAM_ATTR void S9xUpdateScreen(void)
                       * 'underneath' to show through. */
 
                      uint16_t* p = (uint16_t*)(GFX.SubScreen + y * GFX.Pitch2);
-                     uint16_t* q = p + pClip->Right [c][5] * x2;
-                     p += pClip->Left [c][5] * x2;
+                     uint16_t* q = p + R * x2;
+                     p += L * x2;
 
                      while (p < q)
                         *p++ = (uint16_t) GFX.FixedColour;
@@ -2756,8 +2924,8 @@ IRAM_ATTR void S9xUpdateScreen(void)
          uint32_t y;
          for (y = starty; y <= endy; y++)
          {
-            memset(GFX.ZBuffer + y * GFX.ZPitch, 0, IPPU.RenderedScreenWidth);
-            memset(GFX.SubZBuffer + y * GFX.ZPitch, 1, IPPU.RenderedScreenWidth);
+            memset(GFX.ZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT, 0, SNES_VIS_WIDTH);
+            memset(GFX.SubZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT, 1, SNES_VIS_WIDTH);
 
             if (IPPU.Clip [0].Count [5])
             {
@@ -2766,8 +2934,8 @@ IRAM_ATTR void S9xUpdateScreen(void)
                 * the main screen that will allow the sub-screen
                 * 'underneath' to show through. */
                uint32_t b = GFX.FixedColour | (GFX.FixedColour << 16);
-               uint32_t* p = (uint32_t*)(GFX.SubScreen + y * GFX.Pitch2);
-               uint32_t* q = (uint32_t*)((uint16_t*) p + IPPU.RenderedScreenWidth);
+               uint32_t* p = (uint32_t*)((uint16_t*)(GFX.SubScreen + y * GFX.Pitch2) + SNES_VIS_LEFT);
+               uint32_t* q = (uint32_t*)((uint16_t*) p + SNES_VIS_WIDTH);
 
                while (p < q)
                   *p++ = b;
@@ -2786,9 +2954,9 @@ IRAM_ATTR void S9xUpdateScreen(void)
          uint32_t y;
          for (y = starty; y <= endy; y++)
          {
-            uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2);
-            uint8_t* d = GFX.SubZBuffer + y * GFX.ZPitch;
-            uint8_t* e = d + IPPU.RenderedScreenWidth;
+            uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + SNES_VIS_LEFT;
+            uint8_t* d = GFX.SubZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT;
+            uint8_t* e = d + SNES_VIS_WIDTH;
 
             while (d < e)
             {
@@ -2809,18 +2977,19 @@ IRAM_ATTR void S9xUpdateScreen(void)
       {
          uint32_t y;
          uint32_t back = IPPU.ScreenColors [0];
-         uint32_t Left = 0;
-         uint32_t Right = 256;
+         uint32_t Left = SNES_VIS_LEFT;
+         uint32_t Right = SNES_VIS_RIGHT;
          uint32_t Count;
 
          pClip = &IPPU.Clip [0];
          for (y = starty; y <= endy; y++)
          {
             uint32_t b;
+            back = S9xBackdropLine [y];
             if (!(Count = pClip->Count [5]))
             {
-               Left = 0;
-               Right = 256 * x2;
+               Left = SNES_VIS_LEFT * x2;
+               Right = SNES_VIS_RIGHT * x2;
                Count = 1;
             }
 
@@ -2830,6 +2999,10 @@ IRAM_ATTR void S9xUpdateScreen(void)
                {
                   Left = pClip->Left [b][5] * x2;
                   Right = pClip->Right [b][5] * x2;
+                  if (Left < SNES_VIS_LEFT * x2)
+                     Left = SNES_VIS_LEFT * x2;
+                  if (Right > SNES_VIS_RIGHT * x2)
+                     Right = SNES_VIS_RIGHT * x2;
                   if (Right <= Left)
                      continue;
                }
@@ -2848,6 +3021,7 @@ IRAM_ATTR void S9xUpdateScreen(void)
                      d += Left;
                      while (d < e)
                      {
+                        SKIP_COVERED(d, p, s += 4);
                         if (*d == 0)
                         {
                            if (*s)
@@ -2877,6 +3051,7 @@ IRAM_ATTR void S9xUpdateScreen(void)
                      d += Left;
                      while (d < e)
                      {
+                        SKIP_COVERED(d, p, s += 4);
                         if (*d == 0)
                         {
                            if (*s)
@@ -2905,6 +3080,7 @@ IRAM_ATTR void S9xUpdateScreen(void)
                   d += Left;
                   while (d < e)
                   {
+                     SKIP_COVERED(d, p, s += 4);
                      if (*d == 0)
                      {
                         if (*s)
@@ -2932,6 +3108,7 @@ IRAM_ATTR void S9xUpdateScreen(void)
                   d += Left;
                   while (d < e)
                   {
+                     SKIP_COVERED(d, p, s += 4);
                      if (*d == 0)
                      {
                         if (*s)
@@ -2964,6 +3141,7 @@ IRAM_ATTR void S9xUpdateScreen(void)
                      d += Left;
                      while (d < e)
                      {
+                        SKIP_COVERED(d, p, s += 4);
                         if (*d == 0)
                         {
                            if (*s)
@@ -2997,17 +3175,28 @@ IRAM_ATTR void S9xUpdateScreen(void)
             for (y = starty; y <= endy; y++)
             {
                uint32_t b;
+               back = S9xBackdropLine [y] * 0x10001u;
                for (b = 0; b < pClip->Count [5]; b++)
                {
                   uint32_t Left = pClip->Left [b][5] * x2;
                   uint32_t Right = pClip->Right [b][5] * x2;
-                  uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + Left;
-                  uint8_t* d = GFX.ZBuffer + y * GFX.ZPitch;
-                  uint8_t* e = d + Right;
+                  uint16_t* p;
+                  uint8_t* d;
+                  uint8_t* e;
+                  if (Left < SNES_VIS_LEFT * x2)
+                     Left = SNES_VIS_LEFT * x2;
+                  if (Right > SNES_VIS_RIGHT * x2)
+                     Right = SNES_VIS_RIGHT * x2;
+                  if (Right <= Left)
+                     continue;
+                  p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + Left;
+                  d = GFX.ZBuffer + y * GFX.ZPitch;
+                  e = d + Right;
                   d += Left;
 
                   while (d < e)
                   {
+                     SKIP_COVERED(d, p, (void) 0);
                      if (*d == 0)
                         *p = (int16_t) back;
                      d++;
@@ -3020,12 +3209,14 @@ IRAM_ATTR void S9xUpdateScreen(void)
          {
             for (y = starty; y <= endy; y++)
             {
-               uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2);
-               uint8_t* d = GFX.ZBuffer + y * GFX.ZPitch;
-               uint8_t* e = d + 256 * x2;
+               uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + SNES_VIS_LEFT * x2;
+               back = S9xBackdropLine [y] * 0x10001u;
+               uint8_t* d = GFX.ZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT * x2;
+               uint8_t* e = d + SNES_VIS_WIDTH * x2;
 
                while (d < e)
                {
+                  SKIP_COVERED(d, p, (void) 0);
                   if (*d == 0)
                      *p = (int16_t) back;
                   d++;
@@ -3051,19 +3242,23 @@ IRAM_ATTR void S9xUpdateScreen(void)
          for (y = starty; y <= endy; y++)
          {
             uint32_t c;
-            uint32_t* p = (uint32_t*)(GFX.Screen + y * GFX.Pitch2);
-            uint32_t* q = (uint32_t*)((uint16_t*) p + IPPU.RenderedScreenWidth);
+            uint32_t* p = (uint32_t*)((uint16_t*)(GFX.Screen + y * GFX.Pitch2) + SNES_VIS_LEFT);
+            if (!PPU.ForcedBlanking)
+               back = S9xBackdropLine [y] * 0x10001u;
+            uint32_t* q = (uint32_t*)((uint16_t*) p + SNES_VIS_WIDTH);
 
             while (p < q)
                *p++ = black;
 
             for (c = 0; c < IPPU.Clip [0].Count [5]; c++)
             {
-               if (IPPU.Clip [0].Right [c][5] > IPPU.Clip [0].Left [c][5])
+               uint32_t L = IPPU.Clip [0].Left [c][5] < SNES_VIS_LEFT ? SNES_VIS_LEFT : IPPU.Clip [0].Left [c][5];
+               uint32_t R = IPPU.Clip [0].Right [c][5] > SNES_VIS_RIGHT ? SNES_VIS_RIGHT : IPPU.Clip [0].Right [c][5];
+               if (R > L)
                {
                   uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2);
-                  uint16_t* q = p + IPPU.Clip [0].Right [c][5] * x2;
-                  p += IPPU.Clip [0].Left [c][5] * x2;
+                  uint16_t* q = p + R * x2;
+                  p += L * x2;
 
                   while (p < q)
                      *p++ = (uint16_t) back;
@@ -3076,8 +3271,10 @@ IRAM_ATTR void S9xUpdateScreen(void)
          uint32_t y;
          for (y = starty; y <= endy; y++)
          {
-            uint32_t* p = (uint32_t*)(GFX.Screen + y * GFX.Pitch2);
-            uint32_t* q = (uint32_t*)((uint16_t*) p + IPPU.RenderedScreenWidth);
+            uint32_t* p = (uint32_t*)((uint16_t*)(GFX.Screen + y * GFX.Pitch2) + SNES_VIS_LEFT);
+            uint32_t* q = (uint32_t*)((uint16_t*) p + SNES_VIS_WIDTH);
+            if (!PPU.ForcedBlanking)
+               back = S9xBackdropLine [y] * 0x10001u;
             while (p < q)
                *p++ = back;
          }
@@ -3087,29 +3284,11 @@ IRAM_ATTR void S9xUpdateScreen(void)
       {
          uint32_t y;
          for (y = starty; y <= endy; y++)
-            memset(GFX.ZBuffer + y * GFX.ZPitch, 0, IPPU.RenderedScreenWidth);
+            memset(GFX.ZBuffer + y * GFX.ZPitch + SNES_VIS_LEFT, 0, SNES_VIS_WIDTH);
          GFX.DB = GFX.ZBuffer;
          RenderScreen(GFX.Screen, false, true, SUB_SCREEN_DEPTH);
       }
    }
 
-   if (PPU.BGMode != 5 && PPU.BGMode != 6 && IPPU.DoubleWidthPixels)
-   {
-      /* Mixture of background modes used on screen - scale width
-       * of all non-mode 5 and 6 pixels. */
-      uint32_t y;
-      for (y = starty; y <= endy; y++)
-      {
-         int32_t x;
-         uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + 255;
-         uint16_t* q = p + 255;
-         for (x = 255; x >= 0; x--, p--, q -= 2)
-            q[0] = q[1] = p[0];
-      }
-   }
-
-   /* Double the height of the pixels just drawn */
-   FIX_INTERLACE(GFX.Screen, false, GFX.ZBuffer);
-
-   IPPU.PreviousLine = IPPU.CurrentLine;
+   /* Pico Held 2: no double width / double height output, nothing to scale */
 }

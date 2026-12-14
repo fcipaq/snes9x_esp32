@@ -68,10 +68,16 @@ typedef struct
     (*S9xApuOpcodes[*IAPU.PC]) (); \
 }
 
+#if APU_ON_CORE1
+/* the SPC700 runs on core 1 and follows the published CPU time (see apu_core1.h) */
+#include "apu_core1.h"
+#define APU_EXECUTE() S9xAPUPublishCPUTime()
+#else
 #define APU_EXECUTE() \
 if (IAPU.APUExecuting) \
     while (APU.Cycles <= CPU.Cycles) \
        APU_EXECUTE1();
+#endif
 
 #endif
 #endif
